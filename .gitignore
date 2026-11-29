@@ -21,3 +21,7 @@ artifacts/
 
 # Local pytest temporary directories
 /.pytest*/
+
+# Local environment variables
+.env.local
+.env.*.local

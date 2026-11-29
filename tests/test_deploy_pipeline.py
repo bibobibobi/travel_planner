@@ -80,3 +80,24 @@ def test_builder_failure_never_deploys(setup_pipeline, monkeypatch):
     with pytest.raises(pipeline.builder.BuildError):
         pipeline.run(9)
     assert not any(event[0] == 'deploy' for event in events)
+
+
+def test_admin_prepare_builds_without_switch_or_restart(setup_pipeline, monkeypatch):
+    _, lock_fd, events = setup_pipeline
+    monkeypatch.setattr(pipeline.controller, 'open_store', lambda: SimpleNamespace(
+        load=lambda: {'current': OLD, 'previous': None, 'transaction': None}))
+    monkeypatch.setattr(pipeline.controller, 'current_revision', lambda: OLD)
+    monkeypatch.setattr(pipeline.controller, 'no_service_jobs', lambda: True)
+    assert pipeline.prepare(9) == (REVISION, DIGEST)
+    assert events == [('receive', 9, lock_fd, True), ('build', REVISION, DIGEST, lock_fd)]
+    with pytest.raises(OSError):
+        os.fstat(lock_fd)
+
+
+def test_admin_prepare_refuses_pending_transaction(setup_pipeline, monkeypatch):
+    _, _, events = setup_pipeline
+    monkeypatch.setattr(pipeline.controller, 'open_store', lambda: SimpleNamespace(
+        load=lambda: {'current': OLD, 'transaction': {'old': OLD, 'new': REVISION}}))
+    with pytest.raises(pipeline.PipelineError, match='pending transaction'):
+        pipeline.prepare(9)
+    assert not events

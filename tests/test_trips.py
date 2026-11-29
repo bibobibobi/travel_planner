@@ -1,6 +1,24 @@
 INVITE_CODE = "test-invite-code"
 
 
+def test_budget_is_not_exposed_or_modified(client, app):
+    from app import Trip, db
+
+    headers = register_and_login(client, 'legacy-budget@example.invalid')
+    response = client.post('/api/trips', headers=headers, json={'title': 'trip', 'start_date': '2026-01-01',
+                           'end_date': '2026-01-02', 'budget': 999})
+    trip_id = response.json['id']
+    with app.app_context():
+        trip = db.session.get(Trip, trip_id)
+        assert trip.budget is None
+        trip.budget = 456
+        db.session.commit()
+    assert 'budget' not in client.get('/api/trips', headers=headers).json[0]
+    assert client.put(f'/api/trips/{trip_id}', headers=headers, json={'title': 'updated', 'budget': 1}).status_code == 200
+    with app.app_context():
+        assert db.session.get(Trip, trip_id).budget == 456
+
+
 def register_and_login(client, email):
     registration = client.post(
         "/api/register",
@@ -28,7 +46,6 @@ def create_trip(client, headers, title):
             "title": title,
             "start_date": "2026-01-01",
             "end_date": "2026-01-03",
-            "budget": "12000",
         },
     )
 

@@ -17,6 +17,7 @@ jobs:
   build:
     if: >-
       ${{ vars.TRAVEL_CD_ENABLED == 'true' &&
+          vars.TRAVEL_AUTH_DEPLOY_READY == 'true' &&
           github.event.workflow_run.name == 'CI' &&
           github.event.workflow_run.path == '.github/workflows/ci.yml' &&
           github.event.workflow_run.event == 'push' &&

@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Candidate root-only controller for already-built releases; no SSH entry."""
+import json
 import os
 import pwd
 import re
@@ -12,6 +13,7 @@ from pathlib import Path
 import deployment_health as health
 import deployment_transaction as transaction
 import receive_artifact as intake
+import release_policy
 import release_tree
 
 ROOT = Path('/opt/travel-app')
@@ -23,6 +25,8 @@ SERVICE_USER = 'travel-app'
 RESTART_TIMEOUT = 45
 CGROUP_ROOT = Path('/sys/fs/cgroup')
 DIGEST = re.compile(r'[0-9a-f]{64}\Z')
+GUARD_DROPIN = Path('/etc/systemd/system/travel.service.d/50-release-policy.conf')
+GUARD_COMMAND = '/usr/local/lib/travel-deploy/release_policy.py'
 
 
 class DeploymentError(RuntimeError):
@@ -124,6 +128,11 @@ def current_revision():
 def switch(revision):
     if not transaction.valid_revision(revision):
         raise DeploymentError('invalid switch target')
+    try:
+        release_policy.check_revision(revision)
+    except (ValueError, OSError) as error:
+        stop_and_confirm()
+        raise OSError('release policy denied switch') from error
     temporary = ROOT / ('.current-' + uuid.uuid4().hex)
     try:
         os.symlink('releases/' + revision, temporary)
@@ -233,21 +242,53 @@ def service_fully_stopped(cgroup):
         return False
 
 
+def create_restart_permit():
+    permit = release_policy.PERMIT_PATH
+    release_policy.trusted_path(permit.parent, directory=True)
+    if permit.parent.stat().st_mode & 0o077:
+        raise RestartUncertain('unsafe restart permit directory; transaction preserved')
+    if os.path.lexists(permit):
+        release_policy.read_root_file(permit, 1024, private=True)
+        permit.unlink()
+    try:
+        fd = os.open(permit, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, 'w', encoding='ascii') as stream:
+            json.dump({'revision': current_revision(), 'pid': os.getpid(), 'start': release_policy.process_start(os.getpid())}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except (OSError, ValueError) as error:
+        raise RestartUncertain('cannot create restart permit; transaction preserved') from error
+    return permit
+
+
 def restart_and_check():
     store = open_store()
     state = store.load()
     if state['transaction'] is None or state['transaction'].get('restart_uncertain', False):
         raise RestartUncertain('restart job status uncertain; pending transaction preserved')
+    try:
+        require_loaded_guard()
+        release_policy.check_revision(current_revision())
+    except (ValueError, OSError, DeploymentError, intake.Rejected, subprocess.SubprocessError) as error:
+        stop_and_confirm()
+        raise transaction.TransactionError('startup policy denied; transaction preserved') from error
     # Persist before submitting: SIGKILL or loss of the systemctl client must
     # not leave a later recovery believing the manager has no outstanding job.
     state['transaction']['restart_uncertain'] = True
     store.save(state)
+    try:
+        permit = create_restart_permit()
+    except (ValueError, OSError, RestartUncertain) as error:
+        stop_and_confirm()
+        raise RestartUncertain('restart permit unavailable; service stopped; transaction preserved') from error
     try:
         result = subprocess.run(['/bin/systemctl', 'restart', SERVICE], stdin=subprocess.DEVNULL,
                                 timeout=RESTART_TIMEOUT, check=False)
     except (OSError, subprocess.SubprocessError) as error:
         raise RestartUncertain('restart client failed or timed out; systemd job status uncertain; '
                                'pending transaction preserved') from error
+    finally:
+        permit.unlink(missing_ok=True)
     if not no_service_jobs():
         raise RestartUncertain('systemd job status uncertain; pending transaction preserved')
     state['transaction']['restart_uncertain'] = False
@@ -306,10 +347,14 @@ def recover_if_needed(store):
                                'manual systemd investigation required')
     if not no_service_jobs():
         raise RestartUncertain('systemd job status uncertain; pending transaction preserved')
-    if current_revision() not in (pending['old'], pending['new']):
+    if current_revision() not in (pending['old'], pending['new'], pending.get('forward')):
         raise DeploymentError('current does not match pending transaction')
-    validate_release(pending['old'], allow_legacy=True)
-    if transaction.recover(store, switch, restart_and_check):
+    try:
+        validate_release(pending['old'], allow_legacy=True)
+    except (DeploymentError, OSError, ValueError):
+        stop_and_confirm()
+        raise
+    if transaction.recover(store, switch, restart_and_check, authorize=release_policy.check_revision, stop=stop_and_confirm):
         print('ROLLBACK_OK')
         return True
     return False
@@ -320,17 +365,42 @@ def deploy(revision):
     if recover_if_needed(store):
         raise DeploymentError('pending transaction was recovered; retry deployment')
     state = store.load()
+    transaction.authorize_or_stop(state['current'], release_policy.check_revision, stop_and_confirm)
     validate_release(state['current'], allow_legacy=True)
     validate_release(revision)
     if not health.healthy() or not service_matches_current(state['current']):
         raise DeploymentError('current release did not pass health checks')
     try:
-        transaction.deploy(store, revision, switch, restart_and_check)
+        transaction.deploy(store, revision, switch, restart_and_check, authorize=release_policy.check_revision, stop=stop_and_confirm)
     except transaction.TransactionError as error:
         if str(error) == 'deployment failed; rollback succeeded':
             print('ROLLBACK_OK')
         raise DeploymentError(str(error)) from error
     print('DEPLOY_OK')
+
+
+def stop_and_confirm():
+    cgroup = service_cgroup()
+    try:
+        result = subprocess.run(['/bin/systemctl', 'stop', SERVICE], stdin=subprocess.DEVNULL,
+                                timeout=RESTART_TIMEOUT, check=False)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RestartUncertain('unable to confirm service stop; pending transaction preserved') from error
+    if result.returncode != 0 or not service_fully_stopped(cgroup):
+        raise RestartUncertain('unable to confirm service stop; pending transaction preserved')
+
+
+def require_loaded_guard():
+    """Reject activation unless the fixed root-owned systemd guard is loaded."""
+    data = read_trusted(GUARD_DROPIN, 1024)
+    expected = b'[Service]\nExecStartPre=+/usr/bin/python3 -I -B /usr/local/lib/travel-deploy/release_policy.py --check-current\n'
+    if data != expected:
+        raise DeploymentError('systemd release policy drop-in is missing or unexpected')
+    intake.trusted(Path(GUARD_COMMAND))
+    result = subprocess.run(['/bin/systemctl', 'show', SERVICE, '--all', '--no-pager', '-p', 'ExecStartPre'],
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=True)
+    if GUARD_COMMAND not in result.stdout or '--check-current' not in result.stdout:
+        raise DeploymentError('systemd release policy guard is not loaded')
 
 
 def recover_uncertain():
@@ -340,24 +410,51 @@ def recover_uncertain():
     pending = state['transaction']
     if pending is None or not pending.get('restart_uncertain', False):
         raise DeploymentError('no uncertain restart transaction')
-    if current_revision() not in (pending['old'], pending['new']):
+    stop_and_confirm()
+    if current_revision() not in (pending['old'], pending['new'], pending.get('forward')):
         raise DeploymentError('current does not match pending transaction')
     validate_release(pending['old'], allow_legacy=True)
     validate_release(pending['new'])
-    cgroup = service_cgroup()
-    try:
-        result = subprocess.run(['/bin/systemctl', 'stop', SERVICE], stdin=subprocess.DEVNULL,
-                                timeout=RESTART_TIMEOUT, check=False)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RestartUncertain('unable to confirm service stop; pending transaction preserved') from error
-    if result.returncode != 0 or not service_fully_stopped(cgroup):
-        raise RestartUncertain('unable to confirm service stop; pending transaction preserved')
     # Clearing only the uncertainty flag is safe after the synchronous stop;
     # the pending transaction remains durable until rollback is healthy.
     pending['restart_uncertain'] = False
     store.save(state)
     if not recover_if_needed(store):
         raise DeploymentError('pending transaction disappeared during recovery')
+
+
+def maintenance_activate(revision):
+    """Admin handoff after maintenance stop and migration; caller holds lifecycle lock."""
+    store = open_store()
+    state = store.load()
+    if state['transaction'] is not None or current_revision() != state['current']:
+        raise DeploymentError('maintenance state is not clean')
+    validate_release(revision)
+    stop_and_confirm()
+    require_loaded_guard()
+    transaction.deploy(store, revision, switch, restart_and_check,
+                       authorize=release_policy.check_revision, stop=stop_and_confirm)
+    print('DEPLOY_OK')
+
+
+def forward_repair(revision):
+    """Admin-only repair of a durable pending transaction without deleting it."""
+    store = open_store()
+    state = store.load()
+    pending = state['transaction']
+    if pending is None:
+        raise DeploymentError('pending transaction or current release is invalid')
+    stop_and_confirm()
+    if current_revision() not in (pending['old'], pending['new'], pending.get('forward')):
+        raise DeploymentError('pending transaction or current release is invalid')
+    validate_release(revision)
+    require_loaded_guard()
+    if pending.get('restart_uncertain', False):
+        pending['restart_uncertain'] = False
+        store.save(state)
+    transaction.forward(store, revision, switch, restart_and_check,
+                        authorize=release_policy.check_revision, stop=stop_and_confirm)
+    print('FORWARD_OK')
 
 
 def main():
@@ -367,7 +464,7 @@ def main():
     action = sys.argv[1]
     lock = None
     try:
-        if action not in ('initialize-existing', 'deploy', 'recover', 'recover-uncertain'):
+        if action not in ('initialize-existing', 'deploy', 'recover', 'recover-uncertain', 'maintenance-activate', 'forward-repair'):
             raise DeploymentError('invalid operation')
         if len(sys.argv) != (2 if action in ('recover', 'recover-uncertain') else 3):
             raise DeploymentError('invalid arguments')
@@ -380,8 +477,12 @@ def main():
             store = open_store()
             if not recover_if_needed(store):
                 print('NO_RECOVERY_NEEDED')
-        else:
+        elif action == 'recover-uncertain':
             recover_uncertain()
+        elif action == 'maintenance-activate':
+            maintenance_activate(sys.argv[2])
+        else:
+            forward_repair(sys.argv[2])
     except (DeploymentError, RestartUncertain, transaction.TransactionError, intake.Rejected, OSError, ValueError,
             subprocess.SubprocessError) as error:
         print(f'ERROR: {error}', file=sys.stderr)

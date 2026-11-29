@@ -148,8 +148,9 @@ install -m 0644 "$repo/deploy/server/deploy_pipeline.py" "$repo/deploy/server/re
     "$repo/deploy/server/artifact_stream.py" "$repo/deploy/server/release_builder.py" \
     "$repo/deploy/server/release_tree.py" "$repo/deploy/server/release_build_worker.py" \
     "$repo/deploy/server/deployment_controller.py" "$repo/deploy/server/deployment_transaction.py" \
+    "$repo/deploy/server/release_policy.py" \
     "$repo/deploy/server/deployment_health.py" "$repo/deploy/server/integration_http_service.py" \
-    "$repo/deploy/server/integration_pipeline.py" "$repo/deploy/server/create_pipeline_test_unit.py" "$mountpoint/tools/"
+    "$repo/deploy/server/integration_pipeline.py" "$repo/deploy/server/integration_floor_fixture.py" "$repo/deploy/server/create_pipeline_test_unit.py" "$mountpoint/tools/"
 install -m 0755 "$repo/scripts/validate_artifact.py" "$repo/scripts/extract_artifact.py" "$mountpoint/tools/"
 port=$(/usr/bin/python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
 unit_create_started=1

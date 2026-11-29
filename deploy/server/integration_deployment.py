@@ -5,7 +5,6 @@ import io
 import os
 import pwd
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -15,9 +14,11 @@ import deployment_controller as controller
 import deployment_health as health
 import deployment_transaction as transaction
 import receive_artifact as intake
+from integration_floor_fixture import approve, configure
 
-mount, app_user, outsider, unit = sys.argv[1:]
+mount, app_user, outsider, unit, port = sys.argv[1:]
 mount = Path(mount)
+port = int(port)
 assert os.geteuid() == 0 and mount.parent == Path('/run')
 assert mount.name.startswith('travel-deploy-test.') and mount.is_dir()
 assert pwd.getpwnam(app_user).pw_uid != 0 and pwd.getpwnam(outsider).pw_uid != 0
@@ -51,11 +52,8 @@ controller.CURRENT = root / 'current'
 controller.SERVICE = health.SERVICE = unit
 controller.SERVICE_USER = app_user
 intake.LOCK = lock
+policy, guard = configure(controller, mount, root)
 
-sock = socket.socket()
-sock.bind(('127.0.0.1', 0))
-port = sock.getsockname()[1]
-sock.close()
 health_file = mount / 'tools/deployment_health.py'
 health_source = health_file.read_text(encoding='utf-8')
 health_source = health_source.replace('http://127.0.0.1:5001', f'http://127.0.0.1:{port}')
@@ -96,6 +94,12 @@ def failure(function, text, *args):
     try:
         locked(function, *args)
     except (controller.DeploymentError, transaction.TransactionError) as error:
+        if text not in str(error):
+            result = subprocess.run(['/bin/systemctl', 'show', controller.SERVICE, '--all', '--no-pager',
+                                     '-p', 'LoadState', '-p', 'ActiveState', '-p', 'FragmentPath', '-p', 'ExecStartPre'],
+                                    capture_output=True, text=True, check=False)
+            print(f'Guard diagnostic: unit={controller.SERVICE} expected={controller.GUARD_COMMAND} --check-current\n'
+                  f'systemctl status={result.returncode}\n{result.stdout}{result.stderr}', file=sys.stderr)
         assert text in str(error), str(error)
     else:
         raise AssertionError('expected rejection: ' + text)
@@ -116,20 +120,19 @@ def cli(*args):
 old, good, unhealthy, startfail = ('a' * 40, 'b' * 40, 'c' * 40, 'd' * 40)
 incomplete, untrusted = 'e' * 40, 'f' * 40
 interrupt_target = '1' * 40
-make_release(old, 'healthy', ready=False)
+make_release(old, 'healthy')
 make_release(good, 'healthy')
 make_release(unhealthy, 'badhealth')
 make_release(startfail, 'startfail')
 make_release(incomplete, 'healthy', ready=False)
 untrusted_path = make_release(untrusted, 'healthy')
 make_release(interrupt_target, 'healthy')
+approve(policy, {revision: 'd' * 64 for revision in (old, good, unhealthy, startfail, interrupt_target)})
 os.chmod(untrusted_path / 'app.py', 0o666)
 (root / 'current').symlink_to('releases/' + old)
-subprocess.run(['/usr/bin/systemd-run', '--quiet', '--unit', unit, '--property=Type=simple',
-                f'--property=User={app_user}', f'--property=WorkingDirectory={root / "current"}',
-                '--property=Restart=no', '/usr/bin/python3',
-                str(mount / 'tools/integration_http_service.py'), str(root), str(port)], check=True)
-locked(controller.initialize, old)
+controller.open_store().save({'current': old, 'previous': None, 'transaction': None})
+subprocess.run(['/bin/systemctl', 'start', unit], check=True, timeout=30)
+controller.require_loaded_guard()
 code, output, errors = cli('deploy', good)
 assert code == 0 and 'DEPLOY_OK' in output, errors
 assert controller.current_revision() == good
@@ -232,6 +235,7 @@ state['transaction'] = {'old': good, 'new': unhealthy}
 store.save(state)
 subprocess.run(['/usr/bin/systemd-run', '--no-block', '--quiet', '--unit', slow_unit,
                 '--property=Type=notify', '--property=TimeoutStartSec=30s', f'--property=User={app_user}',
+                f'--property=ExecStartPre=+/usr/bin/python3 -I -B {guard} --check-current',
                 '/usr/bin/python3', '-c', 'import time; time.sleep(30)'], check=True)
 original_service, original_timeout = controller.SERVICE, controller.RESTART_TIMEOUT
 try:
@@ -250,11 +254,53 @@ try:
     assert os.readlink(root / 'current') == before
     subprocess.run(['/bin/systemctl', 'stop', slow_unit], timeout=20, check=True)
     assert controller.no_service_jobs()
-    # Test-only reset, after the isolated job is confirmed stopped. This is not
-    # an operational recovery procedure for an uncertain production job.
-    store.save(previous_state)
 finally:
     controller.SERVICE, controller.RESTART_TIMEOUT = original_service, original_timeout
+# Resolve the durable transaction through the controller, not by resetting state.
+locked(controller.recover_uncertain)
+assert store.load()['transaction'] is None
 assert health.healthy(total_timeout=20, attempts=3)
 assert controller.current_revision() == good
+
+# A maintenance cutover can deliberately remove the previous release from
+# policy. A failed candidate must remain stopped with its transaction intact.
+repair, repair_bad = '2' * 40, '3' * 40
+make_release(repair, 'healthy')
+make_release(repair_bad, 'badhealth')
+approve(policy, {revision: 'd' * 64 for revision in (unhealthy, repair, repair_bad)})
+assert controller.validate_release(good) == 'd' * 64
+failure(controller.maintenance_activate, 'release not approved', unhealthy)
+pending_before = store.load()
+assert pending_before['transaction'] is not None
+assert controller.current_revision() == unhealthy
+assert controller.service_fully_stopped(controller.service_cgroup())
+failure(controller.recover_if_needed, 'release not approved', store)
+assert store.load() == pending_before
+
+# The old release exists and has a valid marker, but remains unapproved.
+# A switch attempt must fail without changing either current or the transaction.
+try:
+    controller.switch(good)
+except OSError as error:
+    assert 'release policy denied switch' in str(error)
+else:
+    raise AssertionError('unapproved old release was switched into current')
+assert controller.current_revision() == unhealthy and store.load() == pending_before
+
+# The approved candidate is still current. A direct start without a restart
+# permit must fail while the transaction is pending, including after reboot.
+result = subprocess.run(['/bin/systemctl', 'start', unit], timeout=30, check=False)
+assert result.returncode != 0 and controller.service_fully_stopped(controller.service_cgroup())
+assert store.load() == pending_before
+state = store.load()
+state['transaction']['restart_uncertain'] = True
+store.save(state)
+failure(controller.recover_uncertain, 'release not approved')
+assert store.load()['transaction'] is not None
+failure(controller.forward_repair, 'forward health check failed', repair_bad)
+assert store.load()['transaction']['forward'] == repair_bad
+assert controller.service_fully_stopped(controller.service_cgroup())
+locked(controller.forward_repair, repair)
+assert store.load()['transaction'] is None and controller.current_revision() == repair
+assert health.healthy(total_timeout=20, attempts=3)
 print('DEPLOYMENT_INTEGRATION_OK')

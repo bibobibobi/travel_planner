@@ -1,12 +1,15 @@
+import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
@@ -15,7 +18,6 @@ from flask import Blueprint, Flask, current_app, jsonify, request, send_from_dir
 from flask_cors import CORS
 from flask_jwt_extended import (
     JWTManager,
-    create_access_token,
     get_jwt_identity,
     jwt_required,
     verify_jwt_in_request,
@@ -27,13 +29,14 @@ from flask_sqlalchemy import SQLAlchemy
 from google.api_core.exceptions import GoogleAPIError
 
 # ====== 💡 新增：用來產生分享安全代碼的加密工具 ======
-from itsdangerous import BadData, URLSafeTimedSerializer
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 # 💡 密碼加密與 JWT 套件
-from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.security import generate_password_hash
 from werkzeug.utils import secure_filename
+
+from auth_backend import install_auth
 
 load_dotenv()
 
@@ -51,6 +54,7 @@ jwt = JWTManager()
 socketio = SocketIO()
 DEFAULT_UPLOAD_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'uploads')
 VALID_SHARE_ROLES = ('viewer', 'editor')
+UTC_TIMEZONE = timezone(timedelta(0))
 
 
 def parse_allowed_origins(value):
@@ -110,18 +114,28 @@ def parse_health_check_timeout_seconds(value):
 # ====== 自動匯率 API 與 1小時快取機制 ======
 rate_cache = {}
 
+
+class ExchangeRate(float):
+    def __new__(cls, value, source):
+        result = super().__new__(cls, value)
+        result.source = source
+        return result
+
 def get_twd_rate(base_currency):
+    supported = {'TWD', 'JPY', 'KRW', 'THB', 'USD', 'EUR', 'VND', 'CNY'}
+    if base_currency not in supported:
+        raise ValueError('unsupported_currency')
     if base_currency == 'TWD':
-        return 1.0
+        return ExchangeRate(1.0, 'identity')
 
     now = time.time()
     if base_currency in rate_cache and (now - rate_cache[base_currency]['timestamp'] < 3600):
-        return rate_cache[base_currency]['rate']
+        return ExchangeRate(rate_cache[base_currency]['rate'], 'cache')
 
     api_key = os.environ.get("FXRATES_API_KEY")
 
     try:
-        conn = http.client.HTTPSConnection("api.fxratesapi.com")
+        conn = http.client.HTTPSConnection("api.fxratesapi.com", timeout=5)
         url = f"/latest?api_key={api_key}&base={base_currency}&currencies=TWD&resolution=1h&amount=1&places=4&format=json"
         conn.request("GET", url)
         res = conn.getresponse()
@@ -130,8 +144,9 @@ def get_twd_rate(base_currency):
 
         if parsed.get("success") and "rates" in parsed and "TWD" in parsed["rates"]:
             rate = float(parsed["rates"]["TWD"])
-            rate_cache[base_currency] = {'rate': rate, 'timestamp': now}
-            return rate
+            if math.isfinite(rate) and rate > 0:
+                rate_cache[base_currency] = {'rate': rate, 'timestamp': now}
+                return ExchangeRate(rate, 'live')
     except (
         GoogleAPIError,
         OSError,
@@ -142,10 +157,11 @@ def get_twd_rate(base_currency):
         print("API 匯率獲取失敗:", error)
 
     if base_currency in rate_cache:
-        return rate_cache[base_currency]['rate']
+        return ExchangeRate(rate_cache[base_currency]['rate'], 'stale_cache')
 
-    fallbacks = {'JPY': 0.215, 'KRW': 0.024, 'THB': 0.88, 'USD': 32.0, 'EUR': 34.0, 'VND': 0.0013}
-    return fallbacks.get(base_currency, 1.0)
+    # CNY reference: Frankfurter quote dated 2026-11-28, 1 CNY = 4.954 TWD.
+    fallbacks = {'JPY': 0.215, 'KRW': 0.024, 'THB': 0.88, 'USD': 32.0, 'EUR': 34.0, 'VND': 0.0013, 'CNY': 4.954}
+    return ExchangeRate(fallbacks[base_currency], 'fallback')
 
 
 # ================= 資料庫模型 =================
@@ -154,6 +170,8 @@ class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     email = db.Column(db.String(120), unique=True, nullable=False)
     password_hash = db.Column(db.String(256), nullable=False)
+
+AuthSession, RefreshToken, valid_auth_session, cleanup_auth_sessions = install_auth(db, jwt, api, socketio, User)
 
 class Trip(db.Model):
     __tablename__ = 'trip'
@@ -175,6 +193,17 @@ class TripShare(db.Model):
     role = db.Column(db.String(20), nullable=False, default='viewer')
     __table_args__ = (db.UniqueConstraint('trip_id', 'user_id', name='_trip_user_uc'),)
 
+class TripInvitation(db.Model):
+    __tablename__ = 'trip_invitation'
+    id = db.Column(db.Integer, primary_key=True)
+    token_hash = db.Column(db.String(64), nullable=False, unique=True)
+    trip_id = db.Column(db.Integer, db.ForeignKey('trip.id', ondelete='CASCADE'), nullable=False, index=True)
+    creator_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'), nullable=False)
+    role = db.Column(db.String(20), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False)
+    used_at = db.Column(db.DateTime, nullable=True)
+    revoked_at = db.Column(db.DateTime, nullable=True)
+
 class ItineraryItem(db.Model):
     __tablename__ = 'item'
     id = db.Column(db.Integer, primary_key=True)
@@ -195,6 +224,7 @@ class Expense(db.Model):
     day_number = db.Column(db.Integer, default=1)
     amount = db.Column(db.Float, nullable=False)
     twd_amount = db.Column(db.Float, default=0)
+    rate_source = db.Column(db.String(20), nullable=True)
     currency = db.Column(db.String(10), default='JPY')
     category = db.Column(db.String(50), nullable=False)
     description = db.Column(db.Text, nullable=True)
@@ -230,7 +260,10 @@ def socket_connect(auth):
             expiry = claims['exp']
         registry = app_instance.extensions['socket_auth_registry']
         with registry['lock']:
-            registry['sids'][sid] = {'user_id': user_id, 'exp': expiry, 'trips': set()}
+            db.session.expire_all()
+            if not valid_auth_session(claims.get('sid'), identity):
+                return False
+            registry['sids'][sid] = {'user_id': user_id, 'exp': expiry, 'trips': set(), 'session_id': claims['sid']}
         socketio.start_background_task(expire_socket, app_instance, sid)
     except Exception:  # noqa: BLE001 -- authentication must fail closed
         registry = app_instance.extensions['socket_auth_registry']
@@ -297,6 +330,8 @@ def emit_trip_update(event, payload, trip_id):
                 continue
             try:
                 db.session.expire_all()
+                if not valid_auth_session(state['session_id'], str(state['user_id'])):
+                    continue
                 if not has_trip_access(trip_id, state['user_id']):
                     continue
             except Exception:  # noqa: BLE001 -- never send when access cannot be checked
@@ -332,6 +367,8 @@ def on_join(data=None):
             return {'ok': False, 'error': 'unauthenticated'}
         try:
             db.session.expire_all()
+            if not valid_auth_session(state['session_id'], str(state['user_id'])):
+                return {'ok': False, 'error': 'unauthenticated'}
             if not has_trip_access(trip_id, state['user_id']):
                 return {'ok': False, 'error': 'access_denied'}
             if time.time() >= state['exp']:
@@ -340,9 +377,12 @@ def on_join(data=None):
             if room not in rooms():
                 join_room(room)
             state['trips'].add(trip_id)
+        except SQLAlchemyError:
+            db.session.rollback()
+            return {'ok': False, 'error': 'temporarily_unavailable'}
         except Exception:  # noqa: BLE001 -- do not authorize when lookup fails
             db.session.rollback()
-            return {'ok': False, 'error': 'access_denied'}
+            return {'ok': False, 'error': 'temporarily_unavailable'}
     return {'ok': True, 'trip_id': trip_id}
 
 @socketio.on('leave_trip')
@@ -442,80 +482,133 @@ def register():
 
     return jsonify({"message": "註冊成功！"}), 201
 
-@api.route('/api/login', methods=['POST'])
-def login():
-    data = request.get_json()
-    email = data.get('email')
-    password = data.get('password')
-
-    user = User.query.filter_by(email=email).first()
-
-    if not user or not check_password_hash(user.password_hash, password):
-        return jsonify({"error": "帳號或密碼錯誤"}), 401
-
-    access_token = create_access_token(identity=str(user.id))
-
-    return jsonify({
-        "message": "登入成功！",
-        "access_token": access_token
-    }), 200
-
 # ====== 行程分享相關 API ======
 @api.route('/api/trips/generate-share', methods=['POST'])
 @jwt_required()
 def generate_share():
-    current_user_id = get_jwt_identity()
-    data = request.get_json()
-    trip_id = data.get('trip_id')
+    user_id = get_jwt_identity()
+    data = request.get_json(silent=True) or {}
     role = data.get('role', 'viewer')
-
     if role not in VALID_SHARE_ROLES:
         return jsonify({"error": "分享角色必須是 viewer 或 editor"}), 400
-
-    trip = Trip.query.get(trip_id)
-    if not trip or str(trip.user_id) != str(current_user_id):
-        return jsonify({"error": "找不到行程或您無權分享此行程"}), 403
-
-    serializer = URLSafeTimedSerializer(current_app.config['SECRET_KEY'])
-    token = serializer.dumps({'trip_id': trip_id, 'role': role})
-    return jsonify({"share_token": token}), 200
+    with current_app.extensions['socket_auth_registry']['lock']:
+        trip = db.session.query(Trip).filter_by(id=data.get('trip_id')).with_for_update().first()
+        actor = member_role(trip, user_id)
+        if actor != 'owner' and not (actor == 'editor' and role == 'viewer'):
+            return jsonify({"error": "您無權分享此行程"}), 403
+        token = secrets.token_urlsafe(32)
+        invitation = TripInvitation(token_hash=hashlib.sha256(token.encode()).hexdigest(), trip_id=trip.id,
+                                    creator_id=int(user_id), role=role, expires_at=datetime.now(UTC_TIMEZONE).replace(tzinfo=None) + timedelta(hours=24))
+        db.session.add(invitation)
+        db.session.commit()
+        emit_trip_update('members_updated', {'trip_id': trip.id}, trip.id)
+        return jsonify({"share_token": token}), 200
 
 @api.route('/api/trips/accept-share', methods=['POST'])
 @jwt_required()
 def accept_share():
-    current_user_id = get_jwt_identity()
-    data = request.get_json()
-    token = data.get('share_token')
+    user_id = get_jwt_identity()
+    token = (request.get_json(silent=True) or {}).get('share_token')
+    if not isinstance(token, str) or len(token) > 128:
+        return jsonify({"error": "分享連結無效或已過期"}), 400
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with current_app.extensions['socket_auth_registry']['lock']:
+        candidate = TripInvitation.query.filter_by(token_hash=digest).first()
+        if not candidate:
+            return jsonify({"error": "分享連結無效或已過期"}), 400
+        trip = db.session.query(Trip).filter_by(id=candidate.trip_id).with_for_update().first()
+        db.session.expire(candidate)
+        now = datetime.now(UTC_TIMEZONE).replace(tzinfo=None)
+        if not trip or candidate.used_at or candidate.revoked_at or candidate.expires_at <= now:
+            return jsonify({"error": "分享連結無效或已過期"}), 400
+        actor = member_role(trip, candidate.creator_id)
+        if actor != 'owner' and not (actor == 'editor' and candidate.role == 'viewer'):
+            return jsonify({"error": "邀請者已無分享權限"}), 403
+        existing = member_role(trip, user_id)
+        if existing:
+            return jsonify({"message": "您已是成員，角色維持不變", "role": existing}), 200
+        db.session.add(TripShare(trip_id=trip.id, user_id=int(user_id), role=candidate.role))
+        db.session.commit()
+        emit_trip_update('members_updated', {'trip_id': trip.id}, trip.id)
+        return jsonify({"message": "成功加入行程！", "role": candidate.role}), 200
 
-    try:
-        serializer = URLSafeTimedSerializer(current_app.config['SECRET_KEY'])
-        payload = serializer.loads(token, max_age=604800)
-        trip_id = payload['trip_id']
-        role = payload['role']
-    except (BadData, KeyError, TypeError):
-        return jsonify({"error": "分享連結無效或已過期，請重新索取"}), 400
-
-    if role not in VALID_SHARE_ROLES:
-        return jsonify({"error": "分享連結角色無效"}), 400
-
-    trip = Trip.query.get(trip_id)
+def member_role(trip, user_id):
     if not trip:
-        return jsonify({"error": "行程已不存在"}), 404
-    if str(trip.user_id) == str(current_user_id):
-        return jsonify({"message": "這是您自己的行程喔！", "role": "owner"}), 200
+        return None
+    if str(trip.user_id) == str(user_id):
+        return 'owner'
+    share = TripShare.query.filter_by(trip_id=trip.id, user_id=user_id).first()
+    return share.role if share else None
 
-    existing_share = TripShare.query.filter_by(trip_id=trip_id, user_id=current_user_id).first()
-    if existing_share:
-        if existing_share.role != role:
-            existing_share.role = role
+@api.route('/api/trips/<int:trip_id>/members', methods=['GET'])
+@jwt_required()
+def list_trip_members(trip_id):
+    user_id = get_jwt_identity()
+    with current_app.extensions['socket_auth_registry']['lock']:
+        trip = db.session.query(Trip).filter_by(id=trip_id).with_for_update().first()
+        actor = member_role(trip, user_id)
+        if actor not in ('owner', 'editor'):
+            return jsonify({'error': '無權管理成員'}), 403
+        owner = db.session.get(User, trip.user_id)
+        members = [{'id': owner.id, 'email': owner.email, 'role': 'owner'}]
+        members.extend({'id': user.id, 'email': user.email, 'role': share.role}
+                       for share, user in db.session.query(TripShare, User).join(User, User.id == TripShare.user_id)
+                       .filter(TripShare.trip_id == trip_id).all())
+        invitations = TripInvitation.query.filter_by(trip_id=trip_id, used_at=None, revoked_at=None).filter(
+            TripInvitation.expires_at > datetime.now(UTC_TIMEZONE).replace(tzinfo=None)).all()
+        return jsonify({'members': members, 'invitations': [
+            {'id': inv.id, 'role': inv.role, 'creator_id': inv.creator_id,
+             'expires_at': inv.expires_at.isoformat() + 'Z',
+             'can_revoke': actor == 'owner' or str(inv.creator_id) == str(user_id)} for inv in invitations]})
+
+@api.route('/api/trips/<int:trip_id>/members/<int:target_id>', methods=['PATCH', 'DELETE'])
+@jwt_required()
+def manage_trip_member(trip_id, target_id):
+    user_id = get_jwt_identity()
+    with current_app.extensions['socket_auth_registry']['lock']:
+        trip = db.session.query(Trip).filter_by(id=trip_id).with_for_update().first()
+        actor = member_role(trip, user_id)
+        target = TripShare.query.filter_by(trip_id=trip_id, user_id=target_id).first()
+        if not target or str(target_id) == str(user_id) or actor not in ('owner', 'editor'):
+            return jsonify({'error': '無權管理此成員'}), 403
+        if request.method == 'PATCH':
+            role = (request.get_json(silent=True) or {}).get('role')
+            if actor != 'owner':
+                return jsonify({'error': '無權修改角色'}), 403
+            if role not in VALID_SHARE_ROLES:
+                return jsonify({'error': '角色無效'}), 400
+            changed = target.role != role
+            target.role = role
+        else:
+            if actor == 'editor' and target.role != 'viewer':
+                return jsonify({'error': '無權移除此成員'}), 403
+            db.session.delete(target)
+            changed = True
+        if changed:
+            TripInvitation.query.filter_by(trip_id=trip_id, used_at=None, revoked_at=None).update(
+                {'revoked_at': datetime.now(UTC_TIMEZONE).replace(tzinfo=None)}, synchronize_session=False)
+        db.session.commit()
+        if request.method == 'DELETE':
+            cleanup_trip_members(trip_id, target_id)
+        if changed:
+            emit_trip_update('members_updated', {'trip_id': trip_id}, trip_id)
+        return jsonify({'status': 'success'})
+
+@api.route('/api/trips/<int:trip_id>/invitations/<int:invitation_id>', methods=['DELETE'])
+@jwt_required()
+def revoke_trip_invitation(trip_id, invitation_id):
+    user_id = get_jwt_identity()
+    with current_app.extensions['socket_auth_registry']['lock']:
+        trip = db.session.query(Trip).filter_by(id=trip_id).with_for_update().first()
+        actor = member_role(trip, user_id)
+        invite = TripInvitation.query.filter_by(id=invitation_id, trip_id=trip_id).first()
+        if not invite or not (actor == 'owner' or (actor == 'editor' and str(invite.creator_id) == str(user_id))):
+            return jsonify({'error': '無權撤銷邀請'}), 403
+        if not invite.used_at and not invite.revoked_at:
+            invite.revoked_at = datetime.now(UTC_TIMEZONE).replace(tzinfo=None)
             db.session.commit()
-        return jsonify({"message": "您已經在這個行程裡囉！", "role": existing_share.role}), 200
-
-    new_share = TripShare(trip_id=trip_id, user_id=current_user_id, role=role)
-    db.session.add(new_share)
-    db.session.commit()
-
-    return jsonify({"message": "成功加入行程！", "role": role}), 200
+            emit_trip_update('members_updated', {'trip_id': trip_id}, trip_id)
+        return jsonify({'status': 'success'})
 
 # ====== 🤖 AI 掃描發票 API ======
 @api.route('/api/scan-receipt', methods=['POST'])
@@ -577,14 +670,11 @@ def handle_trips():
 
     if request.method == 'POST':
         data = request.get_json()
-        budget_val = int(data.get('budget')) if data.get('budget') not in ["", None] else 0
-
         new_trip = Trip(
             user_id=current_user_id,
             title=data.get('title'),
             start_date=datetime.strptime(data.get('start_date'), "%Y-%m-%d").date(),
-            end_date=datetime.strptime(data.get('end_date'), "%Y-%m-%d").date(),
-            budget=budget_val
+            end_date=datetime.strptime(data.get('end_date'), "%Y-%m-%d").date()
         )
         db.session.add(new_trip)
         db.session.commit()
@@ -598,7 +688,6 @@ def handle_trips():
             "title": t.title,
             "start_date": t.start_date.strftime("%Y-%m-%d"),
             "end_date": t.end_date.strftime("%Y-%m-%d"),
-            "budget": t.budget,
             "role": "owner"
         })
 
@@ -611,7 +700,6 @@ def handle_trips():
                 "title": f"👥 {t.title}",
                 "start_date": t.start_date.strftime("%Y-%m-%d"),
                 "end_date": t.end_date.strftime("%Y-%m-%d"),
-                "budget": t.budget,
                 "role": record.role
             })
 
@@ -624,7 +712,7 @@ def modify_trip(trip_id):
     if request.method == 'DELETE':
         registry = current_app.extensions['socket_auth_registry']
         with registry['lock']:
-            trip = Trip.query.get_or_404(trip_id)
+            trip = db.session.query(Trip).filter_by(id=trip_id).with_for_update().first_or_404()
             is_owner = str(trip.user_id) == str(current_user_id)
             share_record = None if is_owner else TripShare.query.filter_by(
                 trip_id=trip_id, user_id=current_user_id
@@ -632,6 +720,8 @@ def modify_trip(trip_id):
             if is_owner:
                 db.session.delete(trip)
             elif share_record:
+                TripInvitation.query.filter_by(trip_id=trip_id, used_at=None, revoked_at=None).update(
+                    {'revoked_at': datetime.now(UTC_TIMEZONE).replace(tzinfo=None)}, synchronize_session=False)
                 db.session.delete(share_record)
             else:
                 return jsonify({"error": "您無權刪除此行程"}), 403
@@ -762,6 +852,15 @@ def handle_expenses():
         category = request.form.get('category')
         description = request.form.get('description')
 
+        try:
+            amount_value = float(amount)
+            if not math.isfinite(amount_value) or amount_value < 0:
+                raise ValueError
+            rate = get_twd_rate(currency)
+            twd_amount = round(amount_value * rate)
+        except (ValueError, TypeError, OverflowError):
+            return jsonify({'error': '金額或幣別無效'}), 400
+
         image_url = None
         if 'receipt_image' in request.files:
             file = request.files['receipt_image']
@@ -770,12 +869,10 @@ def handle_expenses():
                 file.save(os.path.join(current_app.config['UPLOAD_FOLDER'], filename))
                 image_url = f"/api/uploads/{filename}"
 
-        rate = get_twd_rate(currency)
-        twd_amount = round(float(amount) * rate)
-
         new_expense = Expense(
             trip_id=trip_id, item_id=None, day_number=int(day_number),
-            amount=float(amount), twd_amount=twd_amount, currency=currency,
+            amount=amount_value, twd_amount=twd_amount, currency=currency,
+            rate_source=getattr(rate, 'source', None),
             category=category, description=description, image_url=image_url
         )
         db.session.add(new_expense)
@@ -792,7 +889,7 @@ def handle_expenses():
     return jsonify([{
         "id": str(exp.id), "amount": exp.amount, "twd_amount": getattr(exp, 'twd_amount', 0),
         "currency": exp.currency, "category": exp.category, "description": exp.description,
-        "day_number": exp.day_number, "image_url": exp.image_url
+        "day_number": exp.day_number, "image_url": exp.image_url, "rate_source": exp.rate_source
     } for exp in expenses])
 
 @api.route('/api/expenses/<int:exp_id>', methods=['PUT', 'DELETE'])
@@ -811,18 +908,19 @@ def handle_single_expense(exp_id):
         return jsonify({"status": "deleted"})
 
     data = request.get_json()
-    recalculate = False
-
-    if 'amount' in data:
-        exp.amount = float(data['amount'])
-        recalculate = True
-    if 'currency' in data:
-        exp.currency = data['currency']
-        recalculate = True
-
-    if recalculate:
-        rate = get_twd_rate(exp.currency)
-        exp.twd_amount = round(exp.amount * rate)
+    try:
+        amount_value = float(data.get('amount', exp.amount))
+        currency = data.get('currency', exp.currency)
+        if not math.isfinite(amount_value) or amount_value < 0:
+            raise ValueError
+        if amount_value != exp.amount or currency != exp.currency:
+            rate = get_twd_rate(currency)
+            exp.amount = amount_value
+            exp.currency = currency
+            exp.twd_amount = round(amount_value * rate)
+            exp.rate_source = getattr(rate, 'source', None)
+    except (ValueError, TypeError, OverflowError):
+        return jsonify({'error': '金額或幣別無效'}), 400
 
     if 'category' in data: exp.category = data['category']
     if 'description' in data: exp.description = data['description']
@@ -892,15 +990,30 @@ def create_app(test_config=None):
         SQLALCHEMY_DATABASE_URI=os.environ.get('DATABASE_URL'),
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
         JWT_SECRET_KEY=os.environ.get("JWT_SECRET_KEY"),
-        SECRET_KEY=os.environ.get("SECRET_KEY", "fallback_secret_key"),
+        SECRET_KEY=os.environ.get("SECRET_KEY"),
         UPLOAD_FOLDER=DEFAULT_UPLOAD_FOLDER,
         SOCKETIO_ASYNC_MODE=os.environ.get('SOCKETIO_ASYNC_MODE', 'threading'),
         ALLOWED_ORIGINS=os.environ.get('ALLOWED_ORIGINS'),
         HEALTH_CHECK_TIMEOUT_SECONDS=os.environ.get('HEALTH_CHECK_TIMEOUT_SECONDS', '5'),
+        AUTH_COOKIE_SECURE=os.environ.get('AUTH_COOKIE_SECURE', 'true'),
     )
 
     if test_config:
         flask_app.config.update(test_config)
+
+    cookie_secure = flask_app.config['AUTH_COOKIE_SECURE']
+    if isinstance(cookie_secure, str):
+        if cookie_secure.lower() not in ('true', 'false'):
+            raise ValueError('AUTH_COOKIE_SECURE must be true or false')
+        cookie_secure = cookie_secure.lower() == 'true'
+    if not isinstance(cookie_secure, bool):
+        raise TypeError('AUTH_COOKIE_SECURE must be true or false')
+    flask_app.config['AUTH_COOKIE_SECURE'] = cookie_secure
+
+    @flask_app.cli.command('cleanup-auth-sessions')
+    def cleanup_auth_command():
+        """Remove authentication families 30 days after absolute expiry."""
+        cleanup_auth_sessions()
 
     health_timeout = parse_health_check_timeout_seconds(
         flask_app.config['HEALTH_CHECK_TIMEOUT_SECONDS']
@@ -930,10 +1043,19 @@ def create_app(test_config=None):
     allowed_origins = parse_allowed_origins(flask_app.config['ALLOWED_ORIGINS'])
     flask_app.config['ALLOWED_ORIGINS'] = allowed_origins
     os.makedirs(flask_app.config['UPLOAD_FOLDER'], exist_ok=True)
-    CORS(flask_app, origins=[re.compile('^' + re.escape(origin) + '$') for origin in allowed_origins],
-         always_send=False, supports_credentials=False, vary_header=True)
+    cors_origins = [re.compile('^' + re.escape(origin) + '$') for origin in allowed_origins]
+    CORS(flask_app, resources={
+        r'/api/auth/.*': {'origins': cors_origins, 'supports_credentials': True},
+        r'/api/login': {'origins': cors_origins, 'supports_credentials': True},
+        r'/*': {'origins': cors_origins, 'supports_credentials': False},
+    }, always_send=False, vary_header=True)
     db.init_app(flask_app)
     jwt.init_app(flask_app)
+
+    @flask_app.errorhandler(SQLAlchemyError)
+    def database_unavailable(_error):
+        db.session.rollback()
+        return jsonify(error='database_unavailable'), 503
     try:
         socketio.init_app(
             flask_app,
@@ -963,8 +1085,21 @@ def create_app(test_config=None):
 
 app = create_app()
 
+def initialize_local_database(flask_app):
+    """Create only base tables and apply the verified auth migration locally."""
+    from scripts.migrate_auth import migrate
+    from scripts.migrate_expense_rates import migrate_expense_rates
+    from scripts.migrate_trip_invitations import migrate_trip_invitations
+
+    with flask_app.app_context():
+        base_tables = [table for table in db.metadata.sorted_tables
+                       if table.name not in ('auth_session', 'refresh_token', 'trip_invitation')]
+        db.metadata.create_all(bind=db.engine, tables=base_tables)
+        migrate(db.engine)
+        migrate_expense_rates(db.engine)
+        migrate_trip_invitations(db.engine)
+
+
 if __name__ == '__main__':
-    # 💡 啟動時改用 socketio.run 來驅動 Flask 伺服器
-    with app.app_context():
-        db.create_all()
+    initialize_local_database(app)
     socketio.run(app, host='0.0.0.0', debug=True, port=5001)

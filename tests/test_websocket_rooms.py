@@ -1,5 +1,5 @@
 import pytest
-from flask_jwt_extended import create_access_token
+from conftest import session_access_token
 
 from app import User, db, socketio
 
@@ -11,7 +11,7 @@ def room_setup(app, client):
                  for name in ('owner', 'editor', 'viewer', 'other')]
         db.session.add_all(users)
         db.session.commit()
-        tokens = {name: create_access_token(identity=str(user.id))
+        tokens = {name: session_access_token(identity=str(user.id))
                   for name, user in zip(('owner', 'editor', 'viewer', 'other'), users, strict=True)}
     headers = {name: {'Authorization': 'Bearer ' + token} for name, token in tokens.items()}
     def make_trip(owner):
@@ -60,7 +60,7 @@ def test_invalid_payloads(room_setup, payload):
 def test_database_error_is_closed(room_setup, monkeypatch):
     monkeypatch.setattr('app.has_trip_access', lambda *_args: (_ for _ in ()).throw(RuntimeError()))
     sock, trip = room_setup['sockets']['owner'], room_setup['trip']
-    assert call(sock, 'join_trip', {'trip_id': trip}) == {'ok': False, 'error': 'access_denied'}
+    assert call(sock, 'join_trip', {'trip_id': trip}) == {'ok': False, 'error': 'temporarily_unavailable'}
     socketio.emit('itinerary_updated', {'action': 'test'}, room=f'trip_{trip}')
     assert sock.get_received() == []
 

@@ -18,6 +18,11 @@ def pending(tmp_path, monkeypatch):
     store = transaction.StateStore(tmp_path)
     store.save({'current': OLD, 'previous': None, 'transaction': {'old': OLD, 'new': NEW}})
     monkeypatch.setattr(controller, 'open_store', lambda: store)
+    monkeypatch.setattr(controller, 'require_loaded_guard', lambda: None)
+    monkeypatch.setattr(controller.release_policy, 'check_current', lambda: None)
+    monkeypatch.setattr(controller.release_policy, 'check_revision', lambda _revision: None)
+    monkeypatch.setattr(controller, 'current_revision', lambda: NEW)
+    monkeypatch.setattr(controller, 'create_restart_permit', lambda: tmp_path / 'permit')
     return store
 
 
@@ -29,7 +34,8 @@ def test_restart_client_timeout_preserves_uncertainty(pending, monkeypatch):
         controller.restart_and_check()
     assert pending.load()['transaction']['restart_uncertain'] is True
     with pytest.raises(transaction.TransactionError, match='uncertain'):
-        transaction.recover(pending, lambda revision: pytest.fail('must not switch'), lambda: True)
+        transaction.recover(pending, lambda revision: pytest.fail('must not switch'), lambda: True,
+                            authorize=lambda _revision: None, stop=lambda: None)
 
 
 def test_completed_restart_with_pending_systemd_job_is_uncertain(pending, monkeypatch):
@@ -107,15 +113,17 @@ def test_admin_recovery_refuses_pending_systemd_job(pending, monkeypatch):
     assert pending.load()['transaction']['restart_uncertain'] is True
 
 
-def test_admin_recovery_refuses_unrelated_current(pending, monkeypatch):
+def test_admin_recovery_stops_and_refuses_unrelated_current(pending, monkeypatch):
     state = pending.load()
     state['transaction']['restart_uncertain'] = True
     pending.save(state)
     monkeypatch.setattr(controller, 'current_revision', lambda: 'c' * 40)
-    monkeypatch.setattr(controller.subprocess, 'run', lambda *args, **kwargs: pytest.fail('must not stop'))
+    stopped = []
+    monkeypatch.setattr(controller, 'stop_and_confirm', lambda: stopped.append(True))
     with pytest.raises(controller.DeploymentError, match='does not match'):
         controller.recover_uncertain()
     assert pending.load()['transaction']['restart_uncertain'] is True
+    assert stopped == [True]
 
 
 def test_admin_recovery_refuses_active_service_even_when_no_jobs(pending, monkeypatch):

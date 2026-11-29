@@ -176,7 +176,7 @@ def test_cli_success_and_failure(setup_artifact):
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert result.returncode == 0
     for value in ("EXTRACTION_OK", f"REVISION: {SHA}", f"SHA256: {digest(archive)}",
-                  "FILE_COUNT: 8", "TOTAL_BYTES:", "STAGING_PATH:", str(staging)):
+                  f"FILE_COUNT: {len(valid_files())}", "TOTAL_BYTES:", "STAGING_PATH:", str(staging)):
         assert value in result.stdout
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert result.returncode != 0

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from flask_jwt_extended import create_access_token
+from conftest import session_access_token
 from test_websocket_rooms import call
 
 from app import db, emit_trip_update, expire_socket, socketio
@@ -112,7 +112,7 @@ def test_short_lived_sid_is_disconnected_without_client_event(app, room_setup):
     with registry['lock']:
         owner_id = next(state['user_id'] for state in registry['sids'].values() if state['trips'] == set())
     with app.app_context():
-        short_token = create_access_token(identity=str(owner_id), expires_delta=timedelta(seconds=2))
+        short_token = session_access_token(identity=str(owner_id), expires_delta=timedelta(seconds=2))
     short = socketio.test_client(app, auth={'token': short_token})
     try:
         assert short.is_connected()

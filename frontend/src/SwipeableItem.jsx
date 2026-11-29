@@ -1,10 +1,32 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect } from 'react';
+import { LogOut, Pencil, Trash2 } from 'lucide-react';
 
-export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isOpen, onOpen, onClose, showEdit = true, deleteIcon = '🗑️' }) {
+export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isOpen, onOpen, onClose, showEdit = true, deleteLabel = '刪除' }) {
     const [translateX, setTranslateX] = useState(0);
     const [isDragging, setIsDragging] = useState(false);
     const startXRef = useRef(0);
     const currentTranslateXRef = useRef(0);
+    const actionsRef = useRef(null);
+    const foregroundRef = useRef(null);
+    const actionsOpen = Boolean(isOpen && canEdit);
+
+    const restoreActionFocus = () => {
+        if (actionsRef.current?.contains(document.activeElement)) {
+            foregroundRef.current?.focus({ preventScroll: true });
+        }
+    };
+
+    useLayoutEffect(() => {
+        const actions = actionsRef.current;
+        const foreground = foregroundRef.current;
+        if (!actions) return undefined;
+        if (!actionsOpen) restoreActionFocus();
+        actions.inert = !actionsOpen;
+        actions.setAttribute('aria-hidden', String(!actionsOpen));
+        return () => {
+            if (actions.contains(document.activeElement)) foreground?.focus({ preventScroll: true });
+        };
+    }, [actionsOpen]);
 
     // 新增：用來記錄本次動作究竟是「單純點擊」還是「拖曳滑動」
     const wasDraggedRef = useRef(false);
@@ -12,10 +34,10 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
     const MAX_SWIPE = showEdit ? -100 : -50;
 
     useEffect(() => {
-        if (!isOpen && !isDragging) {
+        if ((!isOpen || !canEdit) && !isDragging) {
             setTranslateX(0);
         }
-    }, [isOpen, isDragging]);
+    }, [isOpen, isDragging, canEdit]);
 
     const handleStart = (clientX) => {
         if (!canEdit) return;
@@ -123,13 +145,15 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
 
     return (
         <div style={styles.container}>
-            <div style={styles.backgroundLayer}>
+            <div ref={actionsRef} style={styles.backgroundLayer}>
                 {showEdit && (
-                    <button onClick={() => { setTranslateX(0); if (onClose) onClose(); onEdit(); }} style={{ background: '#edf2f7', border: 'none', borderRadius: '6px', padding: '8px', cursor: 'pointer', fontSize: '0.9rem' }}>✏️</button>
+                    <button aria-label="編輯" tabIndex={actionsOpen ? 0 : -1} onClick={() => { restoreActionFocus(); setTranslateX(0); if (onClose) onClose(); onEdit(); }} style={{ background: '#edf2f7', border: 'none', borderRadius: '6px', padding: '8px', minHeight: 0, cursor: 'pointer', fontSize: '0.9rem' }}><Pencil aria-hidden="true" /></button>
                 )}
-                <button onClick={() => { setTranslateX(0); if (onClose) onClose(); onDelete(); }} style={{ background: '#fff5f5', color: '#fc8181', border: 'none', borderRadius: '6px', padding: '8px', cursor: 'pointer', fontSize: '0.9rem' }}>{deleteIcon}</button>
+                <button aria-label={deleteLabel} tabIndex={actionsOpen ? 0 : -1} onClick={() => { restoreActionFocus(); setTranslateX(0); if (onClose) onClose(); onDelete(); }} style={{ background: '#fff5f5', color: '#c53030', border: 'none', borderRadius: '6px', padding: '8px', minHeight: 0, cursor: 'pointer', fontSize: '0.9rem' }}>{deleteLabel === '退出行程' ? <LogOut aria-hidden="true" /> : <Trash2 aria-hidden="true" />}</button>
             </div>
             <div
+                ref={foregroundRef}
+                tabIndex={-1}
                 style={styles.foregroundLayer}
                 onTouchStart={onTouchStart}
                 onTouchMove={onTouchMove}

@@ -1,5 +1,5 @@
 import pytest
-from flask_jwt_extended import create_access_token
+from conftest import session_access_token
 
 from app import User, create_app, db, parse_allowed_origins, socketio
 
@@ -55,7 +55,7 @@ def test_allowed_rest_and_preflight(cors_app, origin):
     assert 'content-type' in preflight.headers['Access-Control-Allow-Headers'].lower()
     with cors_app.app_context():
         user = User.query.filter_by(email='cors@example.invalid').one()
-        token = create_access_token(identity=str(user.id))
+        token = session_access_token(identity=str(user.id))
     authorized = client.get('/api/trips', headers={'Origin': origin, 'Authorization': 'Bearer ' + token})
     assert authorized.status_code == 200
     assert authorized.headers['Access-Control-Allow-Origin'] == origin
@@ -117,7 +117,7 @@ def test_missing_origins_deny_origin_but_not_no_origin(tmp_path):
 def test_socket_auth_and_room_policy(cors_app):
     with cors_app.app_context():
         user = User.query.filter_by(email='cors@example.invalid').one()
-        token = create_access_token(identity=str(user.id))
+        token = session_access_token(identity=str(user.id))
     anonymous = socketio.test_client(cors_app, headers={'Origin': 'http://localhost:5173'})
     assert not anonymous.is_connected()
     authorized = socketio.test_client(cors_app, headers={'Origin': 'http://localhost:5173'}, auth={'token': token})

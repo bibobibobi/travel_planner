@@ -16,6 +16,7 @@ import deployment_controller as controller
 import deployment_health as health
 import receive_artifact as receiver
 import release_builder as builder
+from integration_floor_fixture import approve, configure
 
 mount, build_user, app_user, deploy_user, unit, prefix, port, mode = sys.argv[1:]
 mount = Path(mount)
@@ -64,6 +65,7 @@ controller.CURRENT = root / 'current'
 controller.STATE = root / 'deployment-state'
 controller.SERVICE = health.SERVICE = unit
 controller.SERVICE_USER = app_user
+policy, guard = configure(controller, mount, root)
 
 health_file = mount / 'tools/deployment_health.py'
 source = health_file.read_text(encoding='utf-8')
@@ -75,6 +77,8 @@ health_file.write_text(source, encoding='utf-8')
 def artifact(revision, behavior, requirements=b'gunicorn==23.0.0\n'):
     data = io.BytesIO()
     files = {'app.py': (behavior + '\n').encode(), 'websocket_worker.py': b'worker',
+             'auth_backend.py': b'auth', 'scripts/migrate_auth.py': b'migration',
+             'scripts/migrate_expense_rates.py': b'migration', 'scripts/migrate_trip_invitations.py': b'migration',
              'requirements.txt': b'gunicorn==23.0.0\n', 'requirements-prod.txt': requirements,
              'REVISION': (revision + '\n').encode(), 'dist/index.html': b'<html>', 'dist/app.js': b'js'}
     with tarfile.open(fileobj=data, mode='w:gz') as archive:
@@ -106,7 +110,7 @@ def fixture_release(revision, behavior, digest=None):
         marker.chmod(0o444)
 
 
-def invoke(raw, revision, digest):
+def invoke(raw, revision, digest, *, prepare=False, allow_pending=False):
     read_fd, write_fd = os.pipe()
     def send():
         try:
@@ -120,7 +124,10 @@ def invoke(raw, revision, digest):
     try:
         try:
             with contextlib.redirect_stdout(output):
-                pipeline.run(read_fd)
+                if prepare:
+                    pipeline.prepare(read_fd, allow_pending=allow_pending)
+                else:
+                    pipeline.run(read_fd)
         except (pipeline.PipelineError, controller.DeploymentError, receiver.ReceiveError,
                 receiver.Rejected, subprocess.CalledProcessError, builder.BuildError) as error:
             error.pipeline_output = output.getvalue()
@@ -146,13 +153,14 @@ def rejected(raw, revision, digest, expected, message):
 old, new, bad, invalid, wrong_rev, incomplete = ('a' * 40, 'b' * 40, 'c' * 40,
                                                    'd' * 40, 'e' * 40, 'f' * 40)
 if mode == '--recovery-only':
-    fixture_release(old, 'healthy')
+    fixture_release(old, 'healthy', 'd' * 64)
     fixture_release(bad, 'badhealth', 'd' * 64)
+    approve(policy, {old: 'd' * 64, bad: 'd' * 64})
     (root / 'current').symlink_to('releases/' + old)
+    controller.open_store().save({'current': old, 'previous': None, 'transaction': None})
     subprocess.run(['/bin/systemctl', 'start', unit], check=True, timeout=30)
     fd = receiver.take_lock()
     try:
-        controller.initialize(old)
         store = controller.open_store()
         state = store.load()
         state['transaction'] = {'old': old, 'new': bad, 'restart_uncertain': True}
@@ -175,18 +183,22 @@ allowlist.write_text(''.join(f'{rev} {sha}\n' for rev, sha in [
     (new, digest), (new, other_digest), (new, '0' * 64), (wrong_rev, digest),
     (bad, bad_digest), (invalid, invalid_digest), (incomplete, incomplete_digest)]), encoding='ascii')
 allowlist.chmod(0o600)
-fixture_release(old, 'healthy')
+fixture_release(old, 'healthy', 'd' * 64)
 fixture_release(bad, 'badhealth', bad_digest)
 fixture_release(incomplete, 'healthy')
 (root / 'current').symlink_to('releases/' + old)
+approve(policy, {old: 'd' * 64, new: digest, bad: bad_digest})
+controller.open_store().save({'current': old, 'previous': None, 'transaction': None})
 subprocess.run(['/bin/systemctl', 'start', unit], check=True, timeout=30)
-fd = receiver.take_lock()
-try:
-    controller.initialize(old)
-finally:
-    os.close(fd)
+before_state = controller.open_store().load()
+before_pid = subprocess.check_output(['/bin/systemctl', 'show', unit, '-p', 'MainPID', '--value'], text=True)
+result = invoke(raw, new, digest, prepare=True)
+assert 'PREPARE_OK' in result and controller.current_revision() == old
+assert controller.open_store().load() == before_state
+assert subprocess.check_output(['/bin/systemctl', 'show', unit, '-p', 'MainPID', '--value'], text=True) == before_pid
+assert health.healthy()
 result = invoke(raw, new, digest)
-assert 'RECEIVE_OK' in result and 'RELEASE_READY' in result and 'DEPLOY_OK' in result
+assert 'RECEIVE_OK' in result and 'RELEASE_REUSED' in result and 'DEPLOY_OK' in result
 assert controller.current_revision() == new
 assert (root / 'releases' / new / 'venv/BUILD-PACKAGES.txt').is_file()
 result = invoke(raw, new, digest)
@@ -207,6 +219,18 @@ store = controller.open_store()
 state = store.load()
 state['transaction'] = {'old': new, 'new': bad, 'restart_uncertain': True}
 store.save(state)
+assert controller.validate_release(new) == digest
+controller.release_policy.check_revision(new)
+# Simulate the interrupted-maintenance handoff: neither ordinary prebuild nor
+# repair prebuild may proceed while the service has not been stopped.
+for allow_pending, expected in ((False, 'pending transaction'), (True, 'service must be confirmed stopped')):
+    try:
+        invoke(raw, new, digest, prepare=True, allow_pending=allow_pending)
+    except pipeline.PipelineError as error:
+        assert expected in str(error), str(error)
+    else:
+        raise AssertionError('pending maintenance was accepted while service was running')
+assert store.load()['transaction'] is not None
 fd = receiver.take_lock()
 try:
     controller.recover_uncertain()
