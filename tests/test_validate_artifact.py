@@ -26,7 +26,9 @@ def write_archive(path, files=None, members=(), mode="w:gz"):
 
 def valid_files():
     return {
-        "app.py": b"app", "websocket_worker.py": b"worker",
+        "app.py": b"app", "auth_backend.py": b"auth", "websocket_worker.py": b"worker",
+        "scripts/migrate_auth.py": b"migration", "scripts/migrate_expense_rates.py": b"migration",
+        "scripts/migrate_trip_invitations.py": b"migration",
         "requirements.txt": b"flask", "requirements-prod.txt": b"gunicorn",
         "REVISION": (SHA + "\n").encode(), "dist/index.html": b"<html>",
         "dist/assets/app.js": b"console.log(1)", "dist/assets/style.css": b"body{}",
@@ -78,7 +80,8 @@ def test_missing_or_empty_required_files(tmp_path, name):
 
 
 @pytest.mark.parametrize("name", ["../app.py", "/app.py", "dist\\app.js", "dist/.env",
-                                   "dist/node_modules/a.js", "dist/backup.sql", "dist/CON.js"])
+                                   "dist/node_modules/a.js", "dist/backup.sql", "dist/CON.js",
+                                   "scripts/run_local.py", "scripts/other.py", ".env.local", "instance/travel_dev.db"])
 def test_unsafe_or_forbidden_paths(tmp_path, name):
     archive = tmp_path / "bad.tar.gz"
     files = valid_files()

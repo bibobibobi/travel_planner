@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { authClient } from './authClient';
 
 export default function Auth({ onLoginSuccess }) {
     const [isLoginMode, setIsLoginMode] = useState(true);
@@ -19,8 +20,7 @@ export default function Auth({ onLoginSuccess }) {
     const handleSubmit = async (e) => {
         e.preventDefault();
         const request = ++requestRef.current;
-        const startingToken = localStorage.getItem('travel_token');
-        const current = () => mountedRef.current && requestRef.current === request && localStorage.getItem('travel_token') === startingToken;
+        const current = () => mountedRef.current && requestRef.current === request;
         setErrorMessage('');
         setIsLoading(true);
 
@@ -29,6 +29,11 @@ export default function Auth({ onLoginSuccess }) {
         const url = `${BASE_URL}${endpoint}`;
 
         try {
+            if (isLoginMode) {
+                await authClient.login(email, password);
+                if (current()) onLoginSuccess();
+                return;
+            }
             const response = await fetch(url, {
                 method: 'POST',
                 headers: {
@@ -44,11 +49,7 @@ export default function Auth({ onLoginSuccess }) {
                 throw new Error(data.error || '發生錯誤，請稍後再試');
             }
 
-            if (isLoginMode) {
-                // 🎉 登入成功：存入 Token，並直接切換畫面（已移除 alert 提示）
-                localStorage.setItem('travel_token', data.access_token);
-                onLoginSuccess();
-            } else {
+            {
                 // 🎉 註冊成功：保留註冊成功的提示讓使用者知道，並切換回登入模式
                 alert('註冊成功！請使用新帳號登入。');
                 setIsLoginMode(true);
@@ -162,15 +163,16 @@ export default function Auth({ onLoginSuccess }) {
         <div style={styles.container}>
             <div style={styles.card}>
                 <h2 style={styles.title}>
-                    {isLoginMode ? ' 歡迎回到行程小助手' : '📝 建立新帳號'}
+                    {isLoginMode ? '歡迎回到行程小助手' : '建立新帳號'}
                 </h2>
 
                 {errorMessage && <div style={styles.errorBox}>{errorMessage}</div>}
 
                 <form onSubmit={handleSubmit}>
                     <div style={styles.formGroup}>
-                        <label style={styles.label}>Email 信箱</label>
+                        <label htmlFor="auth-email" style={styles.label}>Email 信箱</label>
                         <input
+                            id="auth-email"
                             type="email"
                             value={email}
                             onChange={(e) => setEmail(e.target.value)}
@@ -180,8 +182,9 @@ export default function Auth({ onLoginSuccess }) {
                         />
                     </div>
                     <div style={styles.formGroup}>
-                        <label style={styles.label}>密碼</label>
+                        <label htmlFor="auth-password" style={styles.label}>密碼</label>
                         <input
+                            id="auth-password"
                             type="password"
                             value={password}
                             onChange={(e) => setPassword(e.target.value)}
@@ -192,8 +195,9 @@ export default function Auth({ onLoginSuccess }) {
                     </div>
                     {!isLoginMode && (
                         <div style={styles.formGroup}>
-                            <label style={styles.label}>邀請碼</label>
+                            <label htmlFor="auth-invite" style={styles.label}>邀請碼</label>
                             <input
+                                id="auth-invite"
                                 type="text"
                                 value={inviteCode}
                                 onChange={(e) => setInviteCode(e.target.value)}

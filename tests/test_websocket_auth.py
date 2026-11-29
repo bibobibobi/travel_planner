@@ -3,8 +3,9 @@ from unittest.mock import patch
 
 import jwt as pyjwt
 import pytest
+from conftest import session_access_token
 from flask import current_app, request
-from flask_jwt_extended import create_access_token, create_refresh_token
+from flask_jwt_extended import create_refresh_token
 
 from app import User, create_app, db, socketio
 
@@ -20,7 +21,7 @@ def user(app):
 
 def token(app, identity, **kwargs):
     with app.app_context():
-        return create_access_token(identity=identity, **kwargs)
+        return session_access_token(identity=identity, **kwargs)
 
 
 def assert_rejected(app, auth=None, **kwargs):
@@ -112,7 +113,11 @@ def test_registry_isolation_between_apps(app, user, tmp_path):
             db.create_all()
             db.session.add(User(id=user, email='other@example.invalid', password_hash='unused'))
             db.session.commit()
-        second = socketio.test_client(other, auth={'token': access})
+        rejected = socketio.test_client(other, auth={'token': access})
+        assert not rejected.is_connected()
+        with other.app_context():
+            other_access = session_access_token(identity=str(user))
+        second = socketio.test_client(other, auth={'token': other_access})
         try:
             assert second.is_connected()
             assert len(other.extensions['socket_auth_registry']['sids']) == 1
@@ -141,7 +146,7 @@ def test_request_context_restored_and_sid_stored(app, user, monkeypatch):
     client = socketio.test_client(app, auth={'token': access})
     try:
         assert client.is_connected()
-        assert seen == [(app, '/')]
+        assert seen == [(app, '/'), (app, '/'), (app, '/socket.io')]
         assert len(app.extensions['socket_auth_registry']['sids']) == 1
     finally:
         if client.is_connected():

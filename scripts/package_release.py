@@ -12,7 +12,8 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
-FILES = {'app.py', 'websocket_worker.py', 'requirements.txt', 'requirements-prod.txt', 'REVISION'}
+FILES = {'app.py', 'auth_backend.py', 'websocket_worker.py', 'requirements.txt', 'requirements-prod.txt', 'REVISION',
+         'scripts/migrate_auth.py', 'scripts/migrate_expense_rates.py', 'scripts/migrate_trip_invitations.py'}
 STATIC_EXTENSIONS = frozenset({
     '.html', '.js', '.mjs', '.css', '.svg', '.png', '.jpg', '.jpeg', '.gif',
     '.webp', '.avif', '.ico', '.woff', '.woff2', '.ttf', '.otf',
@@ -106,7 +107,7 @@ def scan_stage(stage, sha):
             info = path.stat(follow_symlinks=False)
             paths.add(name, stat.S_ISDIR(info.st_mode))
             if stat.S_ISDIR(info.st_mode):
-                if name != 'dist' and not allowed_dist_path(name, is_dir=True):
+                if name not in ('dist', 'scripts') and not allowed_dist_path(name, is_dir=True):
                     raise ValueError('Unexpected staging directory')
                 visit(path)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and allowed(name):
@@ -191,6 +192,7 @@ def package(ref, output_dir):
         stage = work / 'stage'
         stage.mkdir()
         for filename in FILES - {'REVISION'}:
+            (stage / filename).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(exported / filename, stage / filename, follow_symlinks=False)
         (stage / 'REVISION').write_bytes(sha.encode('ascii') + b'\n')
         check_build_tree(exported / 'frontend' / 'dist')

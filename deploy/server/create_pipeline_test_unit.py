@@ -12,12 +12,17 @@ def main():
         return 2
     unit_path, mount, user, port = sys.argv[1:]
     unit_path, mount = Path(unit_path), Path(mount)
+    pipeline = (re.fullmatch(r'tptest([a-z0-9]{8})\.service', unit_path.name)
+                and re.fullmatch(r'travel-pipeline-test\.[A-Za-z0-9]{8}', mount.name)
+                and re.fullmatch(r'tpa[a-z0-9]{8}', user))
+    deployment = (re.fullmatch(r'tdtest([a-z0-9]{8})\.service', unit_path.name)
+                  and re.fullmatch(r'travel-deploy-test\.[A-Za-z0-9]{8}', mount.name)
+                  and re.fullmatch(r'tda[a-z0-9]{8}', user))
     if (unit_path.parent != Path('/run/systemd/system') or
-            not re.fullmatch(r'tptest[a-z0-9]{8}\.service', unit_path.name) or
-            mount.parent != Path('/run') or
-            not re.fullmatch(r'travel-pipeline-test\.[A-Za-z0-9]{8}', mount.name) or
-            not re.fullmatch(r'tpa[a-z0-9]{8}', user) or
+            mount.parent != Path('/run') or not (pipeline or deployment) or
             not port.isdecimal() or not 1 <= int(port) <= 65535):
+        return 2
+    if user[3:] != unit_path.stem.removeprefix('tptest').removeprefix('tdtest'):
         return 2
     for directory in (unit_path.parent, mount, mount / 'tools'):
         info = directory.lstat()
@@ -29,6 +34,7 @@ def main():
         return 2
     payload = (f'[Unit]\nDescription=Isolated pipeline test {unit_path.name}\n'
                f'[Service]\nType=simple\nUser={user}\nWorkingDirectory={mount}/app/current\n'
+               f'ExecStartPre=+/usr/bin/python3 -I -B {mount}/tools/integration_guard.py --check-current\n'
                f'ExecStart=/usr/bin/python3 {service} {mount}/app {port}\n'
                'Restart=no\nKillMode=control-group\nTimeoutStopSec=15s\nSendSIGKILL=yes\n').encode('ascii')
     fd = os.open(unit_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)

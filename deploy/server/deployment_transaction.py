@@ -30,9 +30,11 @@ def validate_state(state):
         raise TransactionError('invalid previous revision')
     tx = state['transaction']
     if tx is not None and (not isinstance(tx, dict) or
-                           set(tx) not in ({'old', 'new'}, {'old', 'new', 'restart_uncertain'}) or
+                           set(tx) not in ({'old', 'new'}, {'old', 'new', 'restart_uncertain'},
+                                           {'old', 'new', 'forward'}, {'old', 'new', 'forward', 'restart_uncertain'}) or
                            not valid_revision(tx['old']) or not valid_revision(tx['new']) or
                            ('restart_uncertain' in tx and not isinstance(tx['restart_uncertain'], bool)) or
+                           ('forward' in tx and not valid_revision(tx['forward'])) or
                            tx['old'] != state['current'] or tx['new'] == tx['old']):
         raise TransactionError('invalid pending transaction')
     return state
@@ -72,13 +74,22 @@ class StateStore:
                 os.unlink(name)
 
 
-def recover(store, switch, restart_and_check):
+def authorize_or_stop(revision, authorize, stop):
+    try:
+        authorize(revision)
+    except (ValueError, OSError) as error:
+        stop()
+        raise TransactionError('release not approved; service stopped; transaction preserved') from error
+
+
+def recover(store, switch, restart_and_check, *, authorize, stop):
     state = store.load()
     tx = state['transaction']
     if tx is None:
         return False
     if tx.get('restart_uncertain', False):
         raise TransactionError('restart job status uncertain; pending transaction preserved')
+    authorize_or_stop(tx['old'], authorize, stop)
     try:
         switch(tx['old'])
     except OSError as error:
@@ -89,12 +100,13 @@ def recover(store, switch, restart_and_check):
     return True
 
 
-def deploy(store, revision, switch, restart_and_check):
+def deploy(store, revision, switch, restart_and_check, *, authorize, stop):
     state = store.load()
     if state['transaction'] is not None:
         raise TransactionError('pending transaction requires recovery')
     if not valid_revision(revision) or revision == state['current']:
         raise TransactionError('invalid target revision')
+    authorize_or_stop(revision, authorize, stop)
     old = state['current']
     state['transaction'] = {'old': old, 'new': revision}
     store.save(state)  # durable before touching current
@@ -103,7 +115,29 @@ def deploy(store, revision, switch, restart_and_check):
         if not restart_and_check():
             raise TransactionError('new release failed health checks')
     except (TransactionError, OSError):
-        if recover(store, switch, restart_and_check):
+        if recover(store, switch, restart_and_check, authorize=authorize, stop=stop):
             raise TransactionError('deployment failed; rollback succeeded') from None
         raise
     store.save({'current': revision, 'previous': old, 'transaction': None})
+
+
+def forward(store, revision, switch, restart_and_check, *, authorize, stop):
+    """Persist a new approved repair target before switching; keep pending on failure."""
+    state = store.load()
+    pending = state['transaction']
+    if pending is None or pending.get('restart_uncertain', False):
+        raise TransactionError('pending transaction must be known and certain')
+    if not valid_revision(revision) or revision == pending['old']:
+        raise TransactionError('invalid forward target')
+    authorize_or_stop(revision, authorize, stop)
+    pending['forward'] = revision
+    store.save(state)
+    try:
+        switch(revision)
+        if not restart_and_check():
+            stop()
+            raise TransactionError('forward health check failed; transaction preserved')
+    except OSError as error:
+        stop()
+        raise TransactionError('forward switch failed; transaction preserved') from error
+    store.save({'current': revision, 'previous': pending['old'], 'transaction': None})

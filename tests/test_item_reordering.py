@@ -28,7 +28,6 @@ def create_trip(client, headers, title="排序測試行程"):
             "title": title,
             "start_date": "2026-01-01",
             "end_date": "2026-01-03",
-            "budget": "12000",
         },
     )
     assert response.status_code == 201

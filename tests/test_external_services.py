@@ -33,7 +33,7 @@ def register_and_login(client):
 def test_twd_rate_returns_one_without_calling_an_api_for_twd(monkeypatch):
     app_module.rate_cache.clear()
 
-    def fail_if_called(_host):
+    def fail_if_called(_host, **_kwargs):
         raise AssertionError("TWD should not call the exchange-rate API")
 
     monkeypatch.setattr(app_module.http.client, "HTTPSConnection", fail_if_called)
@@ -50,7 +50,7 @@ def test_twd_rate_caches_a_successful_external_response(monkeypatch):
             return json.dumps({"success": True, "rates": {"TWD": 0.22}}).encode()
 
     class FakeConnection:
-        def __init__(self, host):
+        def __init__(self, host, **_kwargs):
             calls.append(host)
 
         def request(self, method, url):
@@ -70,7 +70,7 @@ def test_twd_rate_caches_a_successful_external_response(monkeypatch):
 def test_twd_rate_uses_fallback_when_the_external_api_fails(monkeypatch):
     app_module.rate_cache.clear()
 
-    def raise_connection_error(_host):
+    def raise_connection_error(_host, **_kwargs):
         raise OSError("network unavailable")
 
     monkeypatch.setattr(

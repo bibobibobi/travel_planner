@@ -30,7 +30,8 @@ CHUNK_SIZE = 64 * 1024
 REVISION_LIMIT = 128
 
 REQUIRED = frozenset({
-    "app.py", "websocket_worker.py", "requirements.txt", "requirements-prod.txt",
+    "app.py", "auth_backend.py", "websocket_worker.py", "requirements.txt", "requirements-prod.txt",
+    "scripts/migrate_auth.py", "scripts/migrate_expense_rates.py", "scripts/migrate_trip_invitations.py",
     "REVISION", "dist/index.html",
 })
 ROOT_FILES = REQUIRED - {"dist/index.html"}

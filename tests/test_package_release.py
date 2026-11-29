@@ -2,6 +2,7 @@ import io
 import os
 import subprocess
 import tarfile
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -106,6 +107,7 @@ def test_stage_rejects_forbidden_resources(stage, name):
 @pytest.fixture
 def stage(tmp_path):
     for name in release.FILES - {'REVISION'}:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes(b'content')
     (tmp_path / 'REVISION').write_bytes((SHA + '\n').encode())
     (tmp_path / 'dist').mkdir()
@@ -250,6 +252,16 @@ def test_checksum_and_publication(stage, tmp_path):
     assert len(digest) == 64 and digest == release.hashlib.sha256(artifact.read_bytes()).hexdigest()
     assert (out / (artifact.name + '.sha256')).read_text() == f'{digest}  {artifact.name}\n'
     assert sorted(p.name for p in out.iterdir()) == sorted([artifact.name, artifact.name + '.sha256'])
+
+
+def test_ci_and_cd_gates_include_frontend_tests_and_upgrade_approval():
+    root = Path(__file__).resolve().parent.parent
+    ci = (root / '.github/workflows/ci.yml').read_text(encoding='utf-8')
+    cd = (root / '.github/workflows/cd.yml').read_text(encoding='utf-8')
+    assert 'run: npm ci' in ci
+    assert 'run: npm run test' in ci
+    assert "vars.TRAVEL_AUTH_DEPLOY_READY == 'true'" in cd
+    assert "github.event.workflow_run.conclusion == 'success'" in cd
 
 
 def test_second_publication_failure_removes_first(stage, tmp_path):

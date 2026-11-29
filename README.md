@@ -71,7 +71,52 @@ ExecStart=/path/to/venv/bin/gunicorn -k websocket_worker.OriginCheckedGeventWork
 
 `ALLOWED_ORIGINS` 以逗號分隔完整的 HTTP／HTTPS origin，例如本機 `http://localhost:5173,http://127.0.0.1:5173`；正式同源服務則設定 `https://bobo-travel-planner.duckdns.org`。不包含路徑、尾端斜線、帳密、query 或 fragment，也不接受 `*` 或 `null`。未設定或空白時，不允許任何帶 Origin 的跨來源請求；無效設定會使應用程式啟動失敗。沒有 Origin 的非瀏覽器客戶端仍須通過 JWT 與行程授權。CORS 並非身分驗證或 API 存取控制。
 
-REST 與 Socket.IO 使用相同的精確 allowlist；瀏覽器的 Origin 必須包含在設定中，包括正式 HTTPS 同源網址。REST 使用 Authorization bearer token，不啟用跨來源 cookie credentials。`gevent-websocket` 原生 worker 在執行 Flask 前就送出 HTTP 101，因此部署必須使用上述 `OriginCheckedGeventWorker`，才能在 WebSocket 升級前拒絕不允許的 Origin；它讀取實際 Flask app 的 `ALLOWED_ORIGINS`，未能取得設定時採拒絕策略。變更後重啟服務前，應確認實際 Nginx 設定會轉送原始 `Host`、正確的 `X-Forwarded-Proto` 與 `/socket.io/` 的 Upgrade／Connection headers，並確認公開網址與 allowlist 完全相符。現有程式未啟用 ProxyFix；不要直接信任來自公網的 forwarded headers，若日後需要 ProxyFix，須先確認代理拓撲並限制可信代理數量與直接存取。上述正式 Nginx 設定尚未在本機驗證。
+REST 與 Socket.IO 使用相同的精確 allowlist；瀏覽器的 Origin 必須包含在設定中，包括正式 HTTPS 同源網址。受保護 REST 使用 bearer token；只有登入與 `/api/auth/` 路徑允許跨來源 cookie credentials。`gevent-websocket` 原生 worker 在執行 Flask 前就送出 HTTP 101，因此部署必須使用上述 `OriginCheckedGeventWorker`，才能在 WebSocket 升級前拒絕不允許的 Origin；它讀取實際 Flask app 的 `ALLOWED_ORIGINS`，未能取得設定時採拒絕策略。變更後重啟服務前，應確認實際 Nginx 設定會轉送原始 `Host`、正確的 `X-Forwarded-Proto` 與 `/socket.io/` 的 Upgrade／Connection headers，並確認公開網址與 allowlist 完全相符。現有程式未啟用 ProxyFix；不要直接信任來自公網的 forwarded headers，若日後需要 ProxyFix，須先確認代理拓撲並限制可信代理數量與直接存取。上述正式 Nginx 設定尚未在本機驗證。
+
+### 本機啟動及資料庫
+
+在獨立本機資料庫測試，先備份既有資料。設定 `.env.local` 的 `DATABASE_URL`、
+`ALLOWED_ORIGINS`、必要密鑰與 `AUTH_COOKIE_SECURE=false`；前端開發設定的
+`VITE_API_URL` 指向相同主機名稱的後端。例如前端使用 `localhost:5173`，後端也應
+使用 `localhost` 而非混用 `127.0.0.1`，以符合 Cookie 與 Origin 規則。實際密鑰不要提交。
+
+Windows 在專案根目錄使用本機啟動工具，工具明確讀取 `.env.local`，並只接受工作區內
+檔名包含 `test`、`dev` 或 `local` 的 SQLite 檔案。無法確認時拒絕啟動；若你的本機
+測試檔名不符合此規則，請先確認目標並自行調整設定，不要將正式資料庫複製或改名為測試庫。
+確認目標確實是獨立本機測試資料後，在 `.env.local` 設定 `LOCAL_SQLITE_TEST_DATABASE=true`；
+這是使用者對目標用途的明確宣告，路徑與檔名檢查本身無法證明資料來源。
+
+```powershell
+.\venv\Scripts\python.exe scripts\run_local.py
+```
+
+另開終端機啟動前端：
+
+```powershell
+cd frontend
+npm.cmd run dev
+```
+
+本機工具強制 threading、僅綁定 `127.0.0.1:5001`，停用 debug 與 reloader；修改後端
+Python 程式後需要手動重啟，前端 Vite 熱更新不受影響。工具先建立缺少的基礎資料表，再
+使用同一資料庫 engine 執行版本化認證、匯率來源及旅程邀請 migration；不會用 `db.create_all()`
+建立認證表。既有正常版本會檢查後保留，新資料庫會
+建立版本紀錄。若已存在未版本化或結構不符的認證表，程式會拒絕啟動；請先備份並檢查，
+不要刪表或自行補版本號。Gunicorn 正式啟動不會執行本機初始化。
+
+Flask 對 SQLite 相對路徑使用 instance 目錄，獨立 migration 工具對相對路徑使用目前目錄，
+兩者可能指向不同檔案。建議兩者使用相同的**絕對路徑** SQLite URL；獨立工具會拒絕相對
+SQLite URL。設定 `AUTH_MIGRATION_DATABASE_URL` 指向受控測試資料庫，執行
+`.\venv\Scripts\python.exe scripts\migrate_auth.py` 可手動檢查／執行 migration。
+記帳匯率來源另使用同一環境變數執行 `.\venv\Scripts\python.exe scripts\migrate_expense_rates.py`。
+旅程邀請另使用相同環境變數執行 `.\venv\Scripts\python.exe scripts\migrate_trip_invitations.py`。
+新邀請在 24 小時內可供多個帳號使用，成員權限變更或移除會使既有邀請失效；舊式無狀態分享連結不再有效，既有成員不受影響。正式部署前須先審查並執行此 migration，確認新增檔案能隨 artifact 交付。回滾到舊版程式會重新接受尚在舊版有效期內的舊式連結，應先停止分享功能或確保所有舊連結失效後再回滾。
+獨立工具需先有對應基礎表，正式環境須經獨立審查與人工執行。
+
+瀏覽器支援 Web Locks 時，各分頁在刷新 Cookie 前取得跨分頁鎖。缺少 Web Locks 時仍支援
+單分頁自動 refresh，依單分頁 Promise 合併並發請求；跨分頁不能保證互斥，若同時使用舊
+refresh token，後端會視為重放並撤銷 session，可能需要重新登入。BroadcastChannel 和儲存
+事件用於登入／登出通知，不是可靠的安全鎖，亦不傳送 token。
 
 ## 技術架構
 
@@ -108,20 +153,6 @@ REST 與 Socket.IO 使用相同的精確 allowlist；瀏覽器的 Origin 必須�
 
 將系統部署至 OCI Ubuntu 主機，使用 Nginx 提供前端靜態檔案服務及反向代理，並透過 Gunicorn 執行 Flask 後端服務，完成前後端與資料庫的部署整合。
 
-## 專案畫面
-
-### 旅遊行程頁面
-
-<img src="https://github.com/bibobibobi/travel_planner/blob/main/大廳頁面.png" width="400" alt="Demo" />
-
-### 拖曳調整行程
-
-<img src="https://github.com/bibobibobi/travel_planner/blob/main/行程拖曳.gif" width="400" alt="Demo" />
-
-### 旅遊費用管理
-
-<img src="https://github.com/bibobibobi/travel_planner/blob/main/記帳.gif" width="400" alt="Demo" />
-
 ## 專案開發方式
 
 本專案由我負責需求規劃、系統功能拆解、前後端整合與部署流程，並運用 AI 協助開發及迭代。
@@ -129,6 +160,33 @@ REST 與 Socket.IO 使用相同的精確 allowlist；瀏覽器的 Origin 必須�
 開發過程中，從行程拖曳互動、資料庫架構調整，到 Linux 主機部署與 Nginx 反向代理，逐步完成具備實際使用情境的全端應用程式。
 
 ## 健康檢查（供未來 CD 使用）
+
+### 認證資料表與維護（尚未完成部署整合）
+
+新版認證需先由管理者在確認備份及資料庫目標後，手動執行獨立的
+`scripts/migrate_auth.py`。以環境變數 `AUTH_MIGRATION_DATABASE_URL` 提供目標連線，
+再執行 `python scripts/migrate_auth.py`；不要把連線資訊放在命令列或版本庫。正式 Gunicorn
+啟動不會自動執行 migration；本機工具的行為見上方說明。候選 Artifact 白名單已加入認證模組及三個 migration，但正式伺服器的 root-owned Validator 尚須由管理員審查更新；部署及回滾前置作業見 [認證與分享升級](deploy/server/AUTH_UPGRADE.md)。
+
+`AUTH_COOKIE_SECURE` 正式 HTTPS 必須為 `true`，本機 HTTP 才可設為 `false`；前後端
+應使用相同主機名稱，並將前端 origin 加入 `ALLOWED_ORIGINS`。新的 Cookie 登入要求先
+透過 `/api/auth/csrf` 取得 CSRF token，前端登入與 refresh 會處理此步驟。
+`flask --app app cleanup-auth-sessions` 手動清除絕對到期超過 30 天的 session 及其完整
+token family；未到清理期限的已使用 token 保留用來偵測重放。資料庫必須已有 migration。
+Rotation 回應永久遺失時，使用舊 token 重試會觸發重放撤銷並需要重新登入。
+
+CNY 的固定備援為 1 CNY = 4.954 TWD，參考 2026-11-28 的 Frankfurter 報價
+（[參考頁面](https://www.quarker.net/en/cny-twd/)）；它是可能過時的估算，非即時或實際銀行成交價。
+後端保存匯率來源，介面對過期快取與固定備援顯示估算提示；既有歷史金額與來源不會被回填或重算。
+其他舊有固定備援也屬估算，並非經即時驗證的報價。
+
+2026-11-29 使用者回報，本機 threading、`debug=False` 且 `use_reloader=False` 時，
+Console 未再出現 `Invalid frame header` 或訂閱失敗，多人同步正常。因 debug 與 reloader
+同時關閉，此對照無法分辨兩者何者造成先前錯誤。
+
+Socket registry 與鎖僅存在單一程序：撤銷提交完成後，不會再授權新的 Room 操作或
+排送受保護事件；撤銷之前已排送或正在網路傳輸的事件無法收回。此保證依賴單一
+worker，擴充至多 worker 前須重新設計跨程序撤銷與同步。
 
 - `GET /api/health` 是 liveness check，不需 JWT，也不會連資料庫或外部服務；正常回傳 `200 {"status":"ok"}`。
 - `GET /api/ready` 是 readiness check，不需 JWT；以唯讀 `SELECT 1` 探測資料庫連線與基本查詢。成功回傳 `200 {"status":"ready","database":"ok"}`；連線或查詢失敗時回傳 `503 {"status":"not_ready","database":"unavailable"}`。
