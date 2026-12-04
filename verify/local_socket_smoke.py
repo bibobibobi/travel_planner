@@ -13,6 +13,31 @@ import requests
 import socketio
 
 
+def checked_response(response, expected_status, action, required_field=None):
+    """Check HTTP before reading JSON; never print untrusted response content."""
+    safe_errors = {
+        'database_unavailable', 'origin_denied', 'csrf_or_origin_denied',
+        'invalid_session', 'Token has been revoked', 'Token has expired',
+        'Missing Authorization Header', 'access_denied',
+    }
+    if response.status_code != expected_status:
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        error = data.get('error', data.get('msg')) if isinstance(data, dict) else None
+        detail = error if isinstance(error, str) and error in safe_errors else 'unrecognized or non-JSON error (redacted)'
+        raise AssertionError(f'{action}: HTTP {response.status_code}, expected {expected_status}; {detail}')
+    if required_field is not None:
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        if not isinstance(data, dict) or required_field not in data:
+            raise AssertionError(f'{action}: HTTP {response.status_code}, missing expected field {required_field}')
+        return data[required_field]
+
+
 def main():
     root = Path(__file__).resolve().parent.parent
     with tempfile.TemporaryDirectory(prefix='travel-socket-test-') as directory:
@@ -58,13 +83,14 @@ def main():
                 session.trust_env = False
                 result = session.post(base + '/api/register', json={
                     'email': email, 'password': 'test-password', 'invite_code': 'isolated-test-invite'}, timeout=5)
-                result.raise_for_status()
-                token = session.get(base + '/api/auth/csrf', headers={'Origin': origin}, timeout=5).json()['csrf_token']
+                checked_response(result, 201, 'register')
+                result = session.get(base + '/api/auth/csrf', headers={'Origin': origin}, timeout=5)
+                token = checked_response(result, 200, 'CSRF bootstrap', 'csrf_token')
                 headers = {'Origin': origin, 'X-CSRF-Token': token}
                 result = session.post(base + '/api/login', headers=headers,
                                       json={'email': email, 'password': 'test-password'}, timeout=5)
-                result.raise_for_status()
-                return session, headers, result.json()['access_token']
+                access_token = checked_response(result, 200, 'login', 'access_token')
+                return session, headers, access_token
 
             owner, auth_headers, access = new_user('owner@example.invalid')
             viewer, _, viewer_access = new_user('viewer@example.invalid')
@@ -72,10 +98,12 @@ def main():
             denied = requests.get(base + '/socket.io/?EIO=4&transport=polling',
                                   headers={'Origin': 'http://localhost.evil:5173'}, timeout=5)
             assert denied.status_code == 400
-            trip = owner.post(base + '/api/trips', headers=bearer, json={
-                'title': 'test', 'start_date': '2026-01-01', 'end_date': '2026-01-02'}, timeout=5).json()['id']
-            invite = owner.post(base + '/api/trips/generate-share', headers=bearer,
-                                json={'trip_id': trip, 'role': 'viewer'}, timeout=5).json()['share_token']
+            result = owner.post(base + '/api/trips', headers=bearer, json={
+                'title': 'test', 'start_date': '2026-01-01', 'end_date': '2026-01-02'}, timeout=5)
+            trip = checked_response(result, 201, 'create trip', 'id')
+            result = owner.post(base + '/api/trips/generate-share', headers=bearer,
+                                json={'trip_id': trip, 'role': 'viewer'}, timeout=5)
+            invite = checked_response(result, 200, 'generate share', 'share_token')
             viewer_headers = {'Authorization': 'Bearer ' + viewer_access}
             assert viewer.post(base + '/api/trips/accept-share', headers=viewer_headers,
                                json={'share_token': invite}, timeout=5).status_code == 200
@@ -118,7 +146,8 @@ def main():
             revoked = threading.Event()
             other.on('members_updated', lambda _data: member_change.set())
             other.on('access_revoked', lambda _data: revoked.set())
-            members = owner.get(base + f'/api/trips/{trip}/members', headers=bearer, timeout=5).json()['members']
+            result = owner.get(base + f'/api/trips/{trip}/members', headers=bearer, timeout=5)
+            members = checked_response(result, 200, 'list trip members', 'members')
             viewer_id = next(member['id'] for member in members if member['role'] == 'viewer')
             member_url = base + f'/api/trips/{trip}/members/{viewer_id}'
             assert owner.patch(member_url, headers=bearer, json={'role': 'editor'}, timeout=5).status_code == 200
@@ -136,9 +165,9 @@ def main():
                               json={'trip_id': trip, 'content': 'after revoke'}, timeout=5).status_code == 201
             assert not event.wait(.5)
             refreshed = owner.post(base + '/api/auth/refresh', headers=auth_headers, timeout=5)
-            assert refreshed.status_code == 200
+            refreshed_token = checked_response(refreshed, 200, 'refresh session', 'access_token')
             upgraded.disconnect()
-            renewed = connect(refreshed.json()['access_token'], ['websocket'])
+            renewed = connect(refreshed_token, ['websocket'])
             assert renewed.connected
             print(f'PASS: {mode} polling, websocket, upgrade, reconnect, sync, revoke and refreshed token')
         finally:

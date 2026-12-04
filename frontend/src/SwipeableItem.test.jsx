@@ -15,6 +15,20 @@ function Card({ canEdit = true, showEdit = true, onEdit = () => {}, onDelete = (
 }
 
 describe('滑動操作', () => {
+  it('垂直捲動不觸發點擊，下一次獨立點擊可操作', () => {
+    const select = vi.fn(); render(<Card onSelect={select} />);
+    const content = screen.getByText('卡片內容');
+    const foreground = content.parentElement;
+    fireEvent.touchStart(foreground, { touches: [{ clientX: 50, clientY: 20 }] });
+    fireEvent.touchMove(foreground, { touches: [{ clientX: 50, clientY: 100 }] });
+    fireEvent.touchEnd(foreground);
+    fireEvent.click(content);
+    expect(select).not.toHaveBeenCalled();
+    fireEvent.touchStart(foreground, { touches: [{ clientX: 50, clientY: 20 }] });
+    fireEvent.touchEnd(foreground);
+    fireEvent.click(content);
+    expect(select).toHaveBeenCalledOnce();
+  });
   it('預設僅顯示完整卡片，滑開與滑回維持原本距離', () => {
     render(<Card />);
     const foreground = screen.getByText('卡片內容').parentElement;

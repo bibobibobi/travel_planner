@@ -1,12 +1,103 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from 'react'
 import { DragDropContext, Droppable, Draggable } from '@hello-pangea/dnd'
 import Auth from './Auth'
 import SwipeableItem from './SwipeableItem'
 import { apiFetch, authClient } from './authClient'
+import { getDefaultTripDay, getTripDayForDate, getTripDays, toLocalDateInputValue } from './dateUtils'
 // 💡 新增引入 socket.io-client
 import { io } from 'socket.io-client'
-import { Bed, Bookmark, Bot, CalendarDays, Camera, Car, Check, ChevronDown, ChevronUp, CircleHelp, Clock3, Eye, GripVertical, Image as ImageIcon, Link, MapPin, Plane, ReceiptText, ShoppingBag, ShoppingCart, Sparkles, StickyNote, UserMinus, Users, Utensils, Wallet, X } from 'lucide-react'
+import { Bed, Bookmark, Bot, CalendarDays, Camera, Car, Check, ChevronDown, ChevronRight, ChevronUp, CircleHelp, Clock3, Eye, GripVertical, Image as ImageIcon, Link, MapPin, Plane, ReceiptText, ShoppingBag, ShoppingCart, Sparkles, StickyNote, UserMinus, Users, Utensils, Wallet, X } from 'lucide-react'
+import { parseReceiptDescription, receiptTitle } from './receiptUtils'
 import './App.css'
+
+function LoadingSkeleton({ kind }) {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => { const timer = setTimeout(() => setVisible(true), 180); return () => clearTimeout(timer); }, []);
+  if (!visible) return null;
+  return <div role="status" aria-label="正在載入資料" className={`skeleton skeleton-${kind}`}><div aria-hidden="true"><i /><i /><i /></div></div>;
+}
+
+function ItineraryNote({ memo, expanded, onToggle }) {
+  const textRef = useRef(null);
+  const [overflow, setOverflow] = useState(false);
+  useEffect(() => {
+    const element = textRef.current;
+    if (!element) return undefined;
+    let active = true;
+    const measure = () => {
+      const lineHeight = parseFloat(window.getComputedStyle(element).lineHeight);
+      if (active && lineHeight && element.clientWidth) setOverflow(element.scrollHeight > lineHeight * 2 + 1);
+    };
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+    observer?.observe(element);
+    window.addEventListener('resize', measure);
+    queueMicrotask(measure);
+    document.fonts?.ready.then(measure);
+    return () => { active = false; observer?.disconnect(); window.removeEventListener('resize', measure); };
+  }, [memo, expanded]);
+  return <div className="itinerary-note"><StickyNote aria-hidden="true" /><div className="itinerary-note-content"><span ref={textRef} className={expanded ? 'note-text expanded' : 'note-text'}>{memo}</span>{(overflow || expanded) && <button type="button" className="note-toggle" aria-expanded={expanded} onMouseDown={event => event.stopPropagation()} onTouchStart={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); onToggle(); }}>{expanded ? '收起備註' : '展開完整備註'}</button>}</div></div>;
+}
+
+function ItineraryMemo({ value, onChange, sheetOpen }) {
+  const textareaRef = useRef(null);
+  useLayoutEffect(() => {
+    const textarea = textareaRef.current;
+    if (!textarea || !textarea.getClientRects().length) return;
+    const mapInput = textarea.previousElementSibling;
+    const mapStyle = window.getComputedStyle(mapInput);
+    const minimum = mapInput.getBoundingClientRect().height;
+    textarea.style.fontFamily = mapStyle.fontFamily;
+    textarea.style.fontWeight = mapStyle.fontWeight;
+    textarea.style.lineHeight = mapStyle.lineHeight;
+    const lineHeight = parseFloat(mapStyle.lineHeight) || parseFloat(mapStyle.fontSize) * 1.2;
+    const borderHeight = parseFloat(mapStyle.borderTopWidth) + parseFloat(mapStyle.borderBottomWidth);
+    textarea.style.height = 'auto';
+    textarea.style.height = `${Math.max(minimum, Math.min(textarea.scrollHeight + borderHeight, minimum + lineHeight * 4))}px`;
+  }, [value, sheetOpen]);
+  return <textarea ref={textareaRef} className="new-itinerary-memo" rows={1} placeholder="備註（選填）" value={value} onChange={onChange} />;
+}
+
+function DayNavigation({ totalDays, selected, today, displayDate, onSelect }) {
+  const stripRef = useRef(null);
+  useLayoutEffect(() => {
+    const strip = stripRef.current;
+    const button = strip?.querySelector('[aria-current="date"]');
+    if (!strip || !button) return;
+    const left = strip.scrollLeft + button.getBoundingClientRect().left - strip.getBoundingClientRect().left - (strip.clientWidth - button.offsetWidth) / 2;
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    strip.scrollTo?.({ left, behavior: reduced ? 'auto' : 'smooth' });
+  }, [selected]);
+  return <nav ref={stripRef} className="day-navigation" aria-label="快速跳轉日期">{Array.from({ length: totalDays }, (_, i) => i + 1).map(day => <button type="button" key={day} aria-current={selected === day ? 'date' : undefined} onClick={() => onSelect(day)}><span>Day {day} · {displayDate(day)}</span>{today === day && <small>今天</small>}</button>)}</nav>;
+}
+
+function AddSheet({ open, onClose, title, error, suspended, children }) {
+  const panelRef = useRef(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    const previous = document.activeElement;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    panelRef.current?.focus();
+    return () => { document.body.style.overflow = overflow; if (previous?.isConnected) previous.focus({ preventScroll: true }); };
+  }, [open]);
+  const onKeyDown = event => {
+    if (suspended) return;
+    if (event.key === 'Escape') { event.stopPropagation(); onClose(); }
+    if (event.key !== 'Tab') return;
+    const controls = [...panelRef.current.querySelectorAll('button:not([disabled]), input:not([disabled]):not([type="file"]), select:not([disabled]), textarea:not([disabled])')].filter(element => element.getClientRects().length);
+    if (!controls.length) return;
+    if (event.shiftKey && (document.activeElement === controls[0] || document.activeElement === panelRef.current)) { event.preventDefault(); controls.at(-1).focus(); }
+    else if (!event.shiftKey && document.activeElement === controls.at(-1)) { event.preventDefault(); controls[0].focus(); }
+  };
+  return <div className={`add-sheet ${open ? 'is-open' : ''}`}>
+    {open && <div className="add-sheet-backdrop" onClick={onClose} />}
+    <div className="add-sheet-panel" ref={panelRef} tabIndex={open ? -1 : undefined} role={open ? 'dialog' : undefined} aria-modal={open ? 'true' : undefined} aria-label={open ? title : undefined} onKeyDown={onKeyDown}>
+      <div className="add-sheet-heading"><strong>{title}</strong><button type="button" aria-label="關閉新增表單" onClick={onClose}><X aria-hidden="true" /></button></div>
+      {open && error && <div role="alert">{error}</div>}
+      {children}
+    </div>
+  </div>;
+}
 
 function AuthenticatedImage({ imageUrl, token, baseUrl, alt, style }) {
   const [blob, setBlob] = useState(null);
@@ -64,6 +155,46 @@ function LocalImagePreview({ file, alt, style }) {
   return blob?.file === file ? <img src={blob.url} alt={alt} style={style} /> : null;
 }
 
+function ExpenseDetail({ expense, trip, canEdit, token, baseUrl, error, onClose, onEdit, onDelete, onEnlarge, suspended }) {
+  const dialogRef = useRef(null);
+  const [photoOpen, setPhotoOpen] = useState(false);
+  const { details } = parseReceiptDescription(expense.description);
+  const money = value => Number(value).toLocaleString(undefined, { maximumFractionDigits: 8 });
+  const hasNumber = value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
+  useEffect(() => {
+    const previous = document.activeElement;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    dialogRef.current?.focus();
+    return () => { document.body.style.overflow = overflow; if (previous?.isConnected) previous.focus({ preventScroll: true }); };
+  }, []);
+  const onKeyDown = event => {
+    if (suspended) return;
+    if (event.key === 'Escape') { event.stopPropagation(); onClose(); }
+    if (event.key !== 'Tab') return;
+    const controls = [...dialogRef.current.querySelectorAll('button:not([disabled])')];
+    if (!controls.length) return;
+    if (event.shiftKey && (document.activeElement === dialogRef.current || document.activeElement === controls[0])) { event.preventDefault(); controls.at(-1).focus(); }
+    else if (!event.shiftKey && document.activeElement === controls.at(-1)) { event.preventDefault(); controls[0].focus(); }
+  };
+  const date = expense.day_number > 0 ? new Date(`${trip.start_date}T00:00:00`) : null;
+  if (date) date.setDate(date.getDate() + expense.day_number - 1);
+  return <div className="receipt-detail-overlay" onClick={onClose}>
+    <section ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="收據詳情" className="receipt-detail-sheet" onClick={event => event.stopPropagation()} onKeyDown={onKeyDown}>
+      <div className="receipt-detail-heading"><h2>收據詳情</h2><button type="button" aria-label="關閉收據詳情" onClick={onClose}><X aria-hidden="true" /></button></div>
+      {error && <div role="alert" className="receipt-detail-error">{error}</div>}
+      <h3>{receiptTitle(expense)}</h3>
+      <p>{expense.category || '其他'} · {date && !Number.isNaN(date.getTime()) ? `Day ${expense.day_number} (${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()})` : '事前預約 / 門票'}</p>
+      <div className="receipt-detail-amount"><strong>{money(expense.amount)} {expense.currency || 'JPY'}</strong><span>≈ {hasNumber(expense.twd_amount) ? money(expense.twd_amount) : '---'} TWD</span></div>
+      {['fallback', 'stale_cache'].includes(expense.rate_source) && <small>估算匯率</small>}
+      {details?.items.length > 0 && <section className="receipt-detail-section"><h4>商品明細（{details.items.length} 項）</h4>{details.items.map((item, index) => <div className="receipt-detail-line" key={index}><span>{typeof item.name === 'string' && item.name.trim() ? item.name : '未命名商品'}{hasNumber(item.qty) ? ` × ${money(item.qty)}` : ''}</span>{hasNumber(item.price) && <span>{money(item.price)} {expense.currency || 'JPY'}</span>}</div>)}</section>}
+      {details && ['subtotal', 'discount', 'total'].some(key => hasNumber(details[key])) && <section className="receipt-detail-section">{[['subtotal', '小計'], ['discount', '折扣'], ['total', '最終支付']].map(([key, label]) => hasNumber(details[key]) && <div className="receipt-detail-line" key={key}><span>{label}</span><span>{money(details[key])} {expense.currency || 'JPY'}</span></div>)}</section>}
+      {expense.image_url && <section className="receipt-detail-section"><button type="button" className="receipt-photo-toggle" aria-expanded={photoOpen} onClick={() => setPhotoOpen(value => !value)}>查看原始收據照片 {photoOpen ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}</button>{photoOpen && <button type="button" className="receipt-photo-preview" aria-label="放大收據照片" onClick={onEnlarge}><AuthenticatedImage imageUrl={expense.image_url} token={token} baseUrl={baseUrl} alt="原始收據照片" /></button>}</section>}
+      {canEdit && <div className="receipt-detail-actions"><button type="button" onClick={onEdit}>編輯</button><button type="button" onClick={onDelete}>刪除</button></div>}
+    </section>
+  </div>;
+}
+
 function App() {
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [authStatus, setAuthStatus] = useState('loading')
@@ -72,17 +203,26 @@ function App() {
   const fetch = apiFetch;
 
   const [trips, setTrips] = useState([])
+  const [lobbyStatus, setLobbyStatus] = useState('loading')
+  const lobbyLoadedRef = useRef(false)
+  const [loadStatus, setLoadStatus] = useState({ items: 'loading', shopping: 'loading', expenses: 'loading' })
+  const loadedRef = useRef({})
   const [currentTrip, setCurrentTrip] = useState(null)
   const [editingLobbyTripId, setEditingLobbyTripId] = useState(null)
   const [lobbyEditForm, setLobbyEditForm] = useState({})
-  const [newTripForm, setNewTripForm] = useState({ title: '', start_date: '', end_date: '' })
+  const createNewTripForm = () => ({ title: '', start_date: toLocalDateInputValue(), end_date: toLocalDateInputValue() })
+  const [newTripForm, setNewTripForm] = useState(createNewTripForm)
   const [activeTab, setActiveTab] = useState('itinerary')
+  const [addSheetOpen, setAddSheetOpen] = useState(false)
   const [selectedDay, setSelectedDay] = useState(1)
+  const [browseDay, setBrowseDay] = useState(1)
   const [items, setItems] = useState([])
   const [editingItemId, setEditingItemId] = useState(null)
   const [editItemForm, setEditItemForm] = useState({})
   const [newItemForm, setNewItemForm] = useState({ content: '', start_time: '', map_url: '', memo: '', category: '景點' })
   const [shoppingItems, setShoppingItems] = useState([])
+  const [shoppingMode, setShoppingMode] = useState(() => { try { return localStorage.getItem('travelShoppingMode') === 'location' ? 'location' : 'general'; } catch { return 'general'; } })
+  const [expandedNotes, setExpandedNotes] = useState({})
   const [newShopForm, setNewShopForm] = useState({ name: '', location: '', item_image: null })
   const [editingShopId, setEditingShopId] = useState(null)
   const [editShopForm, setEditShopForm] = useState({})
@@ -95,6 +235,7 @@ function App() {
   const [expenseFilterDay, setExpenseFilterDay] = useState(-1);
   const [expenseSummaryExpanded, setExpenseSummaryExpanded] = useState(false);
   const [receiptModalData, setReceiptModalData] = useState(null);
+  const [detailExpense, setDetailExpense] = useState(null);
   const [isReceiptModalForPreview, setIsReceiptModalForPreview] = useState(false);
   const shareDialogRef = useRef(null);
   const receiptDialogRef = useRef(null);
@@ -115,6 +256,14 @@ function App() {
   const [wishlistExpanded, setWishlistExpanded] = useState(false);
   const [dragActive, setDragActive] = useState(false);
   const dragActiveRef = useRef(false);
+  const tabScrollPositions = useRef({ itinerary: 0, shopping: 0, expenses: 0 });
+  const headerRef = useRef(null);
+  const pendingRef = useRef(new Map());
+  const scanAbortRef = useRef(null);
+  const toastTimerRef = useRef(null);
+  const [toast, setToast] = useState('');
+  const [socketState, setSocketState] = useState('offline');
+  useEffect(() => () => clearTimeout(toastTimerRef.current), []);
 
   useEffect(() => {
     const dialog = shareModalOpen ? shareDialogRef.current : receiptModalData ? receiptDialogRef.current : null;
@@ -148,13 +297,42 @@ function App() {
   const guard = (snapshot, callback) => (...args) => {
     if (isCurrent(snapshot)) return callback(...args);
   };
+  const showToast = message => {
+    clearTimeout(toastTimerRef.current);
+    setToast(message);
+    toastTimerRef.current = setTimeout(() => setToast(''), 2000);
+  };
+  const runOnce = (key, operation) => {
+    if (pendingRef.current.has(key)) return Promise.resolve();
+    const marker = {};
+    const snapshot = capture(true);
+    pendingRef.current.set(key, marker);
+    clearTimeout(toastTimerRef.current);
+    setToast('');
+    return Promise.resolve().then(operation).catch(error => {
+      if (isCurrent(snapshot) && !error.status) setRequestError(error.message === 'invalid_image' ? '圖片無法讀取，請更換圖片。' : '網路或圖片處理失敗，請稍後再試。');
+    }).finally(() => {
+      if (pendingRef.current.get(key) === marker) pendingRef.current.delete(key);
+    });
+  };
   const invalidateTrip = useCallback(() => {
+    scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    loadedRef.current = {};
+    setLoadStatus({ items: 'loading', shopping: 'loading', expenses: 'loading' });
+    setExpandedNotes({});
+    pendingRef.current.clear();
+    clearTimeout(toastTimerRef.current);
+    setToast('');
+    setBrowseDay(1);
+    setAddSheetOpen(false);
     lifecycleRef.current.trip++;
     lifecycleRef.current.scan++;
     subscriptionRef.current = null;
     selectedTripRef.current = null;
     setIsScanning(false);
     setReceiptModalData(null);
+    setDetailExpense(null);
     setShareLink('');
     setShareModalOpen(false);
     setNewItemForm({ content: '', start_time: '', map_url: '', memo: '', category: '景點' });
@@ -171,17 +349,26 @@ function App() {
     lifecycleRef.current.session++;
     invalidateTrip();
     setTrips([]);
+    lobbyLoadedRef.current = false;
+    setLobbyStatus('loading');
     setItems([]);
     setExpenses([]);
     setShoppingItems([]);
-    setNewTripForm({ title: '', start_date: '', end_date: '' });
+    setNewTripForm(createNewTripForm());
     setEditingLobbyTripId(null);
     setLobbyEditForm({});
   }, [invalidateTrip]);
   const [syncStatus, setSyncStatus] = useState('尚未連線');
   const [requestError, setRequestError] = useState('');
+  const recordLoaded = useCallback((endpoint, data, setter) => {
+    if (!Array.isArray(data)) throw new Error('invalid_list');
+    loadedRef.current[endpoint] = true;
+    setter(data);
+    setLoadStatus(previous => ({ ...previous, [endpoint]: data.length ? 'success' : 'empty' }));
+  }, []);
 
   useEffect(() => localStorage.setItem('travelBaseCurrency', baseCurrency), [baseCurrency]);
+  useEffect(() => { try { localStorage.setItem('travelShoppingMode', shoppingMode); } catch { /* preference storage is optional */ } }, [shoppingMode]);
 
   const BASE_URL = import.meta.env.VITE_API_URL || '';
   const API_BASE = `${BASE_URL}/api`;
@@ -233,6 +420,7 @@ function App() {
     });
     const onError = (error) => {
       if (socketRef.current !== newSocket || authClient.getToken() !== token) return;
+      setSocketState('connecting');
       if (error.message === 'Connection rejected by server') {
         setSyncStatus('即時同步驗證中，正在嘗試恢復');
         authClient.refresh().catch(() => setSyncStatus('即時同步暫時無法連線，請稍後重試'));
@@ -240,7 +428,7 @@ function App() {
         setSyncStatus('即時同步連線失敗，正在重試');
       }
     };
-    const onReconnectFailed = () => { if (socketRef.current === newSocket && authClient.getToken() === token) setSyncStatus('即時同步無法連線，請重新整理頁面'); };
+    const onReconnectFailed = () => { if (socketRef.current === newSocket && authClient.getToken() === token) { setSocketState('offline'); setSyncStatus('即時同步無法連線，請重新整理頁面'); } };
     const onExpired = () => {
       if (socketRef.current !== newSocket || authClient.getToken() !== token) return;
       authClient.refresh().catch(() => setSyncStatus('即時同步暫時無法更新，請稍後重試'));
@@ -278,13 +466,14 @@ function App() {
           headers: { Authorization: `Bearer ${token}` }
         }).then(res => res.json()).then(data => {
           if (active && subscriptionRef.current === subscription && socketRef.current === socket && authClient.getToken() === token) {
-            setData(Array.isArray(data) ? data : []);
+            recordLoaded(endpoint, data, setData);
           }
         }).catch(error => { if (active && error.status === 403) checkAccess(); else if (active) setSyncStatus('無法更新旅程資料，請稍後重試'); });
       };
       // 告訴伺服器：我進入這個行程了，請把我加進該行程的廣播房間
       const join = () => {
         if (!active || !socket.connected || socketRef.current !== socket) return;
+        setSocketState('connecting');
         const currentAttempt = ++attempt;
         setSyncStatus('正在訂閱即時更新');
         socket.timeout(5000).emit('join_trip', { trip_id: currentTripId }, (error, result) => {
@@ -297,17 +486,18 @@ function App() {
           }
           if (error || !result?.ok) {
             if (result?.error === 'access_denied') { onRevoked({ trip_id: currentTripId }); return; }
+            setSocketState('offline');
             setSyncStatus('即時更新訂閱失敗，請重新選取行程');
             return;
           }
-          setSyncStatus('即時更新已連線');
+          setSocketState('connected'); setSyncStatus('即時更新已連線');
           checkAccess();
           refresh('items', setItems);
           refresh('shopping', setShoppingItems);
           refresh('expenses', setExpenses);
         });
       };
-      const onDisconnect = () => { attempt++; setSyncStatus('即時同步已中斷，正在重連'); };
+      const onDisconnect = () => { attempt++; setSocketState('connecting'); setSyncStatus('即時同步已中斷，正在重連'); };
       if (socket.connected) join();
       socket.on('connect', join);
       socket.on('disconnect', onDisconnect);
@@ -384,7 +574,7 @@ function App() {
         document.removeEventListener('visibilitychange', onResume);
       };
     }
-  }, [socket, currentTripId, token, API_BASE, invalidateTrip, fetch]);
+  }, [socket, currentTripId, token, API_BASE, invalidateTrip, fetch, recordLoaded]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -403,6 +593,8 @@ function App() {
     return headers;
   };
 
+  function fetchTrips() { const snapshot = capture(); return fetch(`${API_BASE}/trips`, { headers: getAuthHeaders() }).then(res => res.json()).then(guard(snapshot, data => { if (!Array.isArray(data)) throw new Error('invalid_list'); lobbyLoadedRef.current = true; setTrips(data); setLobbyStatus(data.length ? 'success' : 'empty'); })).catch(guard(snapshot, () => { if (!lobbyLoadedRef.current) setLobbyStatus('error'); })); }
+
   const handleLogout = async () => {
     invalidateSession();
     socketRef.current?.disconnect();
@@ -415,6 +607,15 @@ function App() {
     setCurrentTrip(null);
     if (!await authClient.logout()) alert('無法確認伺服器已登出，請恢復網路後再次登入並登出。');
   };
+
+  const closeAddSheet = useCallback(() => {
+    lifecycleRef.current.scan++;
+    scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    pendingRef.current.delete('scan');
+    setIsScanning(false);
+    setAddSheetOpen(false);
+  }, []);
 
   useEffect(() => {
     if (isLoggedIn) {
@@ -439,16 +640,43 @@ function App() {
         fetchTrips();
       }
     }
+  // Trip retrieval intentionally runs only after login state changes.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isLoggedIn])
 
-  const fetchTrips = () => { const snapshot = capture(); return fetch(`${API_BASE}/trips`, { headers: getAuthHeaders() }).then(res => res.json()).then(guard(snapshot, data => setTrips(Array.isArray(data) ? data : []))); }
-  const selectTrip = (trip) => { invalidateTrip(); selectedTripRef.current = trip.id; setSyncStatus('等待即時同步連線'); setCurrentTrip(trip); setSelectedDay(1); setExpenseFilterDay(-1); setWishlistExpanded(false); fetchItems(trip.id); fetchExpenses(trip.id); fetchShopping(trip.id); }
-  const fetchTripData = (endpoint, tripId, setter) => { const snapshot = capture(true); return fetch(`${API_BASE}/${endpoint}?trip_id=${tripId}`, { headers: getAuthHeaders() }).then(res => res.json()).then(guard(snapshot, data => { if (selectedTripRef.current === tripId) setter(Array.isArray(data) ? data : []); })); }
+  const changeTab = useCallback((nextTab) => {
+    if (nextTab === activeTab) return;
+    closeAddSheet();
+    tabScrollPositions.current[activeTab] = window.scrollY;
+    setActiveTab(nextTab);
+    requestAnimationFrame(() => {
+      if (!navigator.userAgent.includes('jsdom')) window.scrollTo({ top: tabScrollPositions.current[nextTab] || 0, behavior: 'auto' });
+    });
+  }, [activeTab, closeAddSheet]);
+  const selectTrip = (trip) => {
+    const defaultDay = getDefaultTripDay(trip.start_date, trip.end_date);
+    invalidateTrip(); selectedTripRef.current = trip.id; setSocketState('offline'); setSyncStatus('等待即時同步連線'); setCurrentTrip(trip);
+    setItems([]); setShoppingItems([]); setExpenses([]);
+    setSelectedDay(defaultDay); setNewExpense({ amount: '', category: '飲食', description: '', day_number: defaultDay, receipt_image: null });
+    setExpenseFilterDay(-1); setWishlistExpanded(false); tabScrollPositions.current = { itinerary: 0, shopping: 0, expenses: 0 };
+    fetchItems(trip.id); fetchExpenses(trip.id); fetchShopping(trip.id);
+  }
+  const fetchTripData = (endpoint, tripId, setter) => { const snapshot = capture(true); return fetch(`${API_BASE}/${endpoint}?trip_id=${tripId}`, { headers: getAuthHeaders() }).then(res => res.json()).then(guard(snapshot, data => { if (selectedTripRef.current === tripId) recordLoaded(endpoint, data, setter); })).catch(guard(snapshot, () => { if (selectedTripRef.current === tripId && !loadedRef.current[endpoint]) setLoadStatus(previous => ({ ...previous, [endpoint]: 'error' })); })); }
   const fetchItems = (tripId) => fetchTripData('items', tripId, setItems)
   const fetchExpenses = (tripId) => fetchTripData('expenses', tripId, setExpenses)
   const fetchShopping = (tripId) => fetchTripData('shopping', tripId, setShoppingItems)
 
   const canEdit = currentTrip && (currentTrip.role === 'owner' || currentTrip.role === 'editor');
+  const shoppingGroups = new Map();
+  for (const item of shoppingItems) {
+    const location = typeof item.location === 'string' ? item.location.trim() : '';
+    const key = location || null;
+    if (!shoppingGroups.has(key)) shoppingGroups.set(key, []);
+    shoppingGroups.get(key).push(item);
+  }
+  const shoppingRows = shoppingMode === 'location'
+    ? [...shoppingGroups].flatMap(([location, group]) => [{ heading: true, location, group }, ...group.map(item => ({ item }))])
+    : shoppingItems.map(item => ({ item }));
 
   const loadMembers = () => {
     const snapshot = capture(true);
@@ -469,6 +697,7 @@ function App() {
 
   const handleGenerateShareLink = async () => {
     if (shareGeneratingRef.current) return;
+    clearTimeout(toastTimerRef.current); setToast('');
     shareGeneratingRef.current = true;
     setShareGenerating(true);
     setShareLink(''); setShareMessage(''); setIsCopied(false);
@@ -481,17 +710,26 @@ function App() {
       try {
         if (!navigator.clipboard?.writeText) throw new Error('clipboard_unavailable');
         await navigator.clipboard.writeText(fullUrl);
-        if (isCurrent(snapshot)) { setIsCopied(true); setTimeout(guard(snapshot, () => setIsCopied(false)), 2500); }
+        if (isCurrent(snapshot)) { setIsCopied(true); showToast('已複製邀請連結'); setTimeout(guard(snapshot, () => setIsCopied(false)), 2500); }
       } catch { if (isCurrent(snapshot)) { setShareLink(fullUrl); setShareMessage('無法自動複製，請手動選取並複製連結。'); } }
     } catch { if (isCurrent(snapshot)) setShareMessage('無法產生分享連結，請稍後重試。'); }
     finally { shareGeneratingRef.current = false; setShareGenerating(false); }
   };
 
-  const getTripDays = (start, end) => { const d1 = new Date(start); const d2 = new Date(end); return (Math.ceil(Math.abs(d2 - d1) / (1000 * 60 * 60 * 24)) + 1) || 1 }
   const totalDays = currentTrip ? getTripDays(currentTrip.start_date, currentTrip.end_date) : 1
+  const todayDay = currentTrip ? getTripDayForDate(currentTrip.start_date, currentTrip.end_date) : null
   const getDisplayDate = (startDate, dayNumber) => { if (!startDate || dayNumber === 0) return ''; const date = new Date(startDate + 'T00:00:00'); date.setDate(date.getDate() + dayNumber - 1); return `${date.getMonth() + 1}/${date.getDate()}`; }
+  const jumpToDay = day => {
+    const target = document.getElementById(`itinerary-day-${day}`);
+    if (!target) return;
+    setBrowseDay(day);
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const behavior = reduced ? 'auto' : 'smooth';
+    const top = window.scrollY + target.getBoundingClientRect().top - (headerRef.current?.getBoundingClientRect().height || 0) - 8;
+    window.scrollTo({ top: Math.max(0, top), behavior });
+  };
 
-  const handleCreateTrip = (e) => { e.preventDefault(); const snapshot = capture(); fetch(`${API_BASE}/trips`, { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(newTripForm) }).then(guard(snapshot, () => { fetchTrips(); setNewTripForm({ title: '', start_date: '', end_date: '' }) })) }
+  const handleCreateTrip = (e) => { e.preventDefault(); const snapshot = capture(); fetch(`${API_BASE}/trips`, { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(newTripForm) }).then(guard(snapshot, () => { fetchTrips(); setNewTripForm(createNewTripForm()) })) }
   const startEditingLobbyTrip = (trip, e) => { e.stopPropagation(); setEditingLobbyTripId(trip.id); setLobbyEditForm(trip) }
   const handleUpdateLobbyTrip = (e) => { e.preventDefault(); const snapshot = capture(); fetch(`${API_BASE}/trips/${editingLobbyTripId}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(lobbyEditForm) }).then(guard(snapshot, () => { fetchTrips(); setEditingLobbyTripId(null); })) }
 
@@ -505,22 +743,46 @@ function App() {
     }
   }
 
-  const handleAddItem = (e) => { e.preventDefault(); if (!newItemForm.content) return; const snapshot = capture(true); const orderIndex = items.filter(i => i.day_number === selectedDay).length; fetch(`${API_BASE}/items`, { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ trip_id: currentTrip.id, day_number: selectedDay, order_index: orderIndex, ...newItemForm }) }).then(guard(snapshot, () => { fetchItems(currentTrip.id); setNewItemForm({ content: '', start_time: '', map_url: '', memo: '', category: '景點' }); })).catch(() => { /* apiFetch already reports the failure; keep the form intact. */ }); }
-  const saveEditedItem = () => { const snapshot = capture(true); return fetch(`${API_BASE}/items/${editingItemId}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(editItemForm) }).then(guard(snapshot, () => { fetchItems(currentTrip.id); setEditingItemId(null) })) }
-  const deleteItem = (id) => { if (window.confirm("確定要刪除這個景點嗎？")) { const snapshot = capture(true); fetch(`${API_BASE}/items/${id}`, { method: 'DELETE', headers: getAuthHeaders() }).then(guard(snapshot, () => fetchItems(currentTrip.id))) } }
+  const handleAddItem = (e) => { e.preventDefault(); if (!newItemForm.content.trim()) return; const snapshot = capture(true); const orderIndex = items.filter(i => i.day_number === selectedDay).length; return runOnce('add-item', () => fetch(`${API_BASE}/items`, { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ trip_id: currentTrip.id, day_number: selectedDay, order_index: orderIndex, ...newItemForm }) }).then(guard(snapshot, () => { fetchItems(currentTrip.id); setAddSheetOpen(false); setNewItemForm({ content: '', start_time: '', map_url: '', memo: '', category: '景點' }); showToast('已新增行程'); }))); }
+  const saveEditedItem = () => { const snapshot = capture(true); return runOnce(`item-${editingItemId}`, () => fetch(`${API_BASE}/items/${editingItemId}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(editItemForm) }).then(guard(snapshot, () => { fetchItems(currentTrip.id); setEditingItemId(null); showToast('已儲存修改'); }))); }
+  const deleteItem = (id) => { const key = `item-${id}`; if (!pendingRef.current.has(key) && window.confirm("確定要刪除這個景點嗎？")) { const snapshot = capture(true); return runOnce(key, () => fetch(`${API_BASE}/items/${id}`, { method: 'DELETE', headers: getAuthHeaders() }).then(guard(snapshot, () => { fetchItems(currentTrip.id); showToast('已刪除'); }))); } }
 
-  const compressImage = (file) => { return new Promise((resolve) => { const reader = new FileReader(); reader.readAsDataURL(file); reader.onload = (event) => { const img = new Image(); img.src = event.target.result; img.onload = () => { const MAX_WIDTH = 800; const ratio = MAX_WIDTH / img.width; const canvas = document.createElement('canvas'); canvas.width = MAX_WIDTH; canvas.height = img.height * ratio; const ctx = canvas.getContext('2d'); ctx.drawImage(img, 0, 0, canvas.width, canvas.height); canvas.toBlob((blob) => { resolve(new File([blob], file.name, { type: 'image/jpeg' })); }, 'image/jpeg', 0.7); }; }; }); };
+  const compressImage = (file) => { return new Promise((resolve, reject) => { const reader = new FileReader(); reader.onerror = () => reject(new Error('invalid_image')); reader.readAsDataURL(file); reader.onload = (event) => { const img = new Image(); img.onerror = () => reject(new Error('invalid_image')); img.onload = () => { const MAX_WIDTH = 800; const ratio = MAX_WIDTH / img.width; const canvas = document.createElement('canvas'); canvas.width = MAX_WIDTH; canvas.height = img.height * ratio; const ctx = canvas.getContext('2d'); ctx.drawImage(img, 0, 0, canvas.width, canvas.height); canvas.toBlob((blob) => { if (blob) resolve(new File([blob], file.name, { type: 'image/jpeg' })); else reject(new Error('invalid_image')); }, 'image/jpeg', 0.7); }; img.src = event.target.result; }; }); };
 
-  const handleAddShop = async (e) => { e.preventDefault(); if (!newShopForm.name.trim()) return; const snapshot = capture(true); const formData = new FormData(); formData.append('trip_id', currentTrip.id); formData.append('name', newShopForm.name); formData.append('location', newShopForm.location); if (newShopForm.item_image) { const compressed = await compressImage(newShopForm.item_image); if (!isCurrent(snapshot)) return; formData.append('item_image', compressed); } fetch(`${API_BASE}/shopping`, { method: 'POST', headers: getAuthHeaders(true), body: formData }).then(guard(snapshot, () => { fetchShopping(currentTrip.id); setNewShopForm({ name: '', location: '', item_image: null }); const input = document.getElementById('shop-upload'); if (input) input.value = ''; })).catch(() => { /* apiFetch reports the failure and the form remains available. */ }); }
-  const toggleBoughtStatus = (item) => { if (!canEdit) return; const snapshot = capture(true); fetch(`${API_BASE}/shopping/${item.id}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify({ is_bought: !item.is_bought }) }).then(guard(snapshot, () => fetchShopping(currentTrip.id))) }
-  const saveEditedShop = () => { const snapshot = capture(true); return fetch(`${API_BASE}/shopping/${editingShopId}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(editShopForm) }).then(guard(snapshot, () => { fetchShopping(currentTrip.id); setEditingShopId(null) })) }
-  const deleteShopItem = (id) => { if (window.confirm("確定刪除這項物品嗎？")) { const snapshot = capture(true); fetch(`${API_BASE}/shopping/${id}`, { method: 'DELETE', headers: getAuthHeaders() }).then(guard(snapshot, () => fetchShopping(currentTrip.id))) } }
+  const handleAddShop = (e) => { e.preventDefault(); if (!newShopForm.name.trim()) return; const snapshot = capture(true); return runOnce('add-shop', async () => { const formData = new FormData(); formData.append('trip_id', currentTrip.id); formData.append('name', newShopForm.name); formData.append('location', newShopForm.location); if (newShopForm.item_image) { const compressed = await compressImage(newShopForm.item_image); if (!isCurrent(snapshot)) return; formData.append('item_image', compressed); } await fetch(`${API_BASE}/shopping`, { method: 'POST', headers: getAuthHeaders(true), body: formData }); if (!isCurrent(snapshot)) return; fetchShopping(currentTrip.id); setAddSheetOpen(false); setNewShopForm({ name: '', location: '', item_image: null }); const input = document.getElementById('shop-upload'); if (input) input.value = ''; showToast('已新增購物項目'); }); }
+  const toggleBoughtStatus = (item) => { if (!canEdit || pendingRef.current.has(`shop-${item.id}`)) return; const snapshot = capture(true); setShoppingItems(previous => previous.map(entry => entry.id === item.id ? { ...entry, is_bought: !item.is_bought } : entry)); return runOnce(`shop-${item.id}`, async () => { try { await fetch(`${API_BASE}/shopping/${item.id}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify({ is_bought: !item.is_bought }) }); if (isCurrent(snapshot)) fetchShopping(currentTrip.id); } catch (error) { if (isCurrent(snapshot)) setShoppingItems(previous => previous.map(entry => entry.id === item.id ? { ...entry, is_bought: item.is_bought } : entry)); throw error; } }); }
+  const saveEditedShop = () => { const snapshot = capture(true); return runOnce(`shop-${editingShopId}`, () => fetch(`${API_BASE}/shopping/${editingShopId}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(editShopForm) }).then(guard(snapshot, () => { fetchShopping(currentTrip.id); setEditingShopId(null); showToast('已儲存修改'); }))); }
+  const deleteShopItem = (id) => { const key = `shop-${id}`; if (!pendingRef.current.has(key) && window.confirm("確定刪除這項物品嗎？")) { const snapshot = capture(true); return runOnce(key, () => fetch(`${API_BASE}/shopping/${id}`, { method: 'DELETE', headers: getAuthHeaders() }).then(guard(snapshot, () => { fetchShopping(currentTrip.id); showToast('已刪除'); }))); } }
 
-  const handleAIScan = async (e) => { const input = e.target; const file = input.files[0]; if (!file) return; const snapshot = capture(true); const scan = ++lifecycleRef.current.scan; const valid = () => isCurrent(snapshot) && lifecycleRef.current.scan === scan; setIsScanning(true); try { const compressed = await compressImage(file); if (!valid()) return; const formData = new FormData(); formData.append('receipt_image', compressed); const res = await fetch(`${API_BASE}/scan-receipt`, { method: 'POST', headers: getAuthHeaders(true), body: formData }); if (!res.ok) throw new Error("伺服器辨識失敗"); const aiData = await res.json(); if (!valid()) return; let autoDayNumber = newExpense.day_number; if (aiData.date && currentTrip.start_date) { const tripStart = new Date(currentTrip.start_date + 'T00:00:00'); const receiptDate = new Date(aiData.date + 'T00:00:00'); if (!isNaN(receiptDate.getTime())) { const diffTime = receiptDate - tripStart; const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24)) + 1; if (diffDays >= 1 && diffDays <= totalDays) { autoDayNumber = diffDays; } } } setReceiptModalData({ ...aiData, receipt_image: file, autoDayNumber }); setIsReceiptModalForPreview(true); } catch (err) { if (valid()) { console.error(err); alert("Oops! AI 看不懂這張發票，請確認網路或換一張角度重拍。"); } } finally { if (valid()) { setIsScanning(false); input.value = ''; } } }
-  const handleConfirmAIExpense = () => { const snapshot = capture(true); const formData = new FormData(); formData.append('trip_id', currentTrip.id); formData.append('amount', receiptModalData.amount); formData.append('currency', baseCurrency); formData.append('category', receiptModalData.category); formData.append('description', JSON.stringify(receiptModalData.receipt_details)); formData.append('day_number', receiptModalData.autoDayNumber); if (receiptModalData.receipt_image) formData.append('receipt_image', receiptModalData.receipt_image); fetch(`${API_BASE}/expenses`, { method: 'POST', headers: getAuthHeaders(true), body: formData }).then(guard(snapshot, () => { fetchExpenses(currentTrip.id); setReceiptModalData(null); })); }
-  const handleAddExpense = async (e) => { e.preventDefault(); if (!newExpense.amount) return; const snapshot = capture(true); const formData = new FormData(); formData.append('trip_id', currentTrip.id); formData.append('amount', newExpense.amount); formData.append('currency', baseCurrency); formData.append('category', newExpense.category); formData.append('description', newExpense.description); formData.append('day_number', newExpense.day_number); if (newExpense.receipt_image) { const compressed = await compressImage(newExpense.receipt_image); if (!isCurrent(snapshot)) return; formData.append('receipt_image', compressed); } fetch(`${API_BASE}/expenses`, { method: 'POST', headers: getAuthHeaders(true), body: formData }).then(guard(snapshot, () => { fetchExpenses(currentTrip.id); setNewExpense({ amount: '', category: '飲食', description: '', day_number: newExpense.day_number, receipt_image: null }); const input = document.getElementById('receipt-upload'); if (input) input.value = ''; })) }
-  const saveEditedExpense = () => { const snapshot = capture(true); fetch(`${API_BASE}/expenses/${editingExpenseId}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(editExpenseForm) }).then(guard(snapshot, () => { fetchExpenses(currentTrip.id); setEditingExpenseId(null); })); }
-  const deleteExpense = (id) => { if (window.confirm("確定刪除這筆花費？")) { const snapshot = capture(true); fetch(`${API_BASE}/expenses/${id}`, { method: 'DELETE', headers: getAuthHeaders() }).then(guard(snapshot, () => fetchExpenses(currentTrip.id))) } }
+  const handleAIScan = async (e) => {
+    const input = e.target; const file = input.files[0];
+    if (!file || isScanning || pendingRef.current.has('scan')) return;
+    const marker = {}; const controller = new AbortController();
+    scanAbortRef.current = controller; pendingRef.current.set('scan', marker);
+    const snapshot = capture(true); const scan = ++lifecycleRef.current.scan;
+    const valid = () => isCurrent(snapshot) && lifecycleRef.current.scan === scan;
+    setIsScanning(true);
+    try {
+      const compressed = await compressImage(file); if (!valid()) return;
+      const formData = new FormData(); formData.append('receipt_image', compressed);
+      const res = await fetch(`${API_BASE}/scan-receipt`, { method: 'POST', headers: getAuthHeaders(true), body: formData, signal: controller.signal });
+      const aiData = await res.json(); if (!valid()) return;
+      let autoDayNumber = newExpense.day_number;
+      if (aiData.date) { const receiptDate = new Date(`${aiData.date}T00:00:00`); const recognizedDay = getTripDayForDate(currentTrip.start_date, currentTrip.end_date, receiptDate); if (recognizedDay) autoDayNumber = recognizedDay; }
+      setReceiptModalData({ ...aiData, receipt_image: file, autoDayNumber }); setIsReceiptModalForPreview(true);
+    } catch (err) {
+      if (valid() && err.name !== 'AbortError') { const messages = { 400: '圖片無效或過大，請換一張照片。', 422: '無法辨識收據，請換一張清晰照片或手動記帳。', 429: 'AI 服務額度不足或請求過多，請稍後再試。', 503: 'AI 服務、模型或金鑰暫時無法使用，請聯絡管理員或稍後再試。', 504: 'AI 辨識逾時，請稍後再試。' }; alert(err.message === 'invalid_image' ? '圖片無效，請換一張照片。' : messages[err.status] || '無法連線或辨識收據，請稍後再試。'); }
+    } finally {
+      if (pendingRef.current.get('scan') === marker) pendingRef.current.delete('scan');
+      if (scanAbortRef.current === controller) scanAbortRef.current = null;
+      if (valid()) { setIsScanning(false); input.value = ''; }
+    }
+  }
+  const handleConfirmAIExpense = () => { const snapshot = capture(true); const formData = new FormData(); formData.append('trip_id', currentTrip.id); formData.append('amount', receiptModalData.amount); formData.append('currency', baseCurrency); formData.append('category', receiptModalData.category); formData.append('description', JSON.stringify(receiptModalData.receipt_details)); formData.append('day_number', receiptModalData.autoDayNumber); if (receiptModalData.receipt_image) formData.append('receipt_image', receiptModalData.receipt_image); return runOnce('add-expense', () => fetch(`${API_BASE}/expenses`, { method: 'POST', headers: getAuthHeaders(true), body: formData }).then(guard(snapshot, () => { fetchExpenses(currentTrip.id); setReceiptModalData(null); setAddSheetOpen(false); showToast('已新增記帳'); }))); }
+  const handleAddExpense = (e) => { e.preventDefault(); if (!newExpense.amount || isScanning || pendingRef.current.has('scan')) return; const snapshot = capture(true); return runOnce('add-expense', async () => { const formData = new FormData(); formData.append('trip_id', currentTrip.id); formData.append('amount', newExpense.amount); formData.append('currency', baseCurrency); formData.append('category', newExpense.category); formData.append('description', newExpense.description); formData.append('day_number', newExpense.day_number); if (newExpense.receipt_image) { const compressed = await compressImage(newExpense.receipt_image); if (!isCurrent(snapshot)) return; formData.append('receipt_image', compressed); } await fetch(`${API_BASE}/expenses`, { method: 'POST', headers: getAuthHeaders(true), body: formData }); if (!isCurrent(snapshot)) return; fetchExpenses(currentTrip.id); setAddSheetOpen(false); setNewExpense({ amount: '', category: '飲食', description: '', day_number: newExpense.day_number, receipt_image: null }); const input = document.getElementById('receipt-upload'); if (input) input.value = ''; showToast('已新增記帳'); }); }
+  const saveEditedExpense = () => { const snapshot = capture(true); return runOnce(`expense-${editingExpenseId}`, () => fetch(`${API_BASE}/expenses/${editingExpenseId}`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(editExpenseForm) }).then(guard(snapshot, () => { fetchExpenses(currentTrip.id); setEditingExpenseId(null); showToast('已儲存修改'); }))); }
+  const editExpense = exp => { setDetailExpense(null); setOpenSwipeId(null); setEditingExpenseId(exp.id); setEditExpenseForm(exp); };
+  const deleteExpense = (id) => { const key = `expense-${id}`; if (canEdit && !pendingRef.current.has(key) && window.confirm("確定刪除這筆花費？")) { const snapshot = capture(true); return runOnce(key, () => fetch(`${API_BASE}/expenses/${id}`, { method: 'DELETE', headers: getAuthHeaders() }).then(guard(snapshot, () => { setDetailExpense(null); fetchExpenses(currentTrip.id); showToast('已刪除'); }))); } }
 
   const onDragEnd = (result) => { if (!canEdit) return; const { source, destination } = result; if (!destination) return; const snapshot = capture(true); const sDay = parseInt(source.droppableId.split('-')[1]); const dDay = parseInt(destination.droppableId.split('-')[1]); const newItems = items.map(item => ({ ...item })); const sItems = newItems.filter(i => i.day_number === sDay).sort((a, b) => a.order_index - b.order_index); const [moved] = sItems.splice(source.index, 1); moved.day_number = dDay; const dItems = sDay === dDay ? sItems : newItems.filter(i => i.day_number === dDay).sort((a, b) => a.order_index - b.order_index); dItems.splice(destination.index, 0, moved); const payload = [...sItems.map((it, idx) => ({ id: it.id, order_index: idx, day_number: sDay })), ...dItems.map((it, idx) => ({ id: it.id, order_index: idx, day_number: dDay }))]; setItems(newItems.map(it => { const up = payload.find(p => p.id === it.id); return up ? { ...it, ...up } : it; })); fetch(`${API_BASE}/items/reorder`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify({ reordered_items: payload }) }).catch(guard(snapshot, () => setItems(items))); }
 
@@ -552,39 +814,16 @@ function App() {
 
   const getTabStyle = (tabName) => ({ padding: '8px 14px', backgroundColor: activeTab === tabName ? (tabName === 'itinerary' ? '#e6fffa' : tabName === 'shopping' ? '#ebf8ff' : '#fff5f5') : 'transparent', color: activeTab === tabName ? (tabName === 'itinerary' ? '#319795' : tabName === 'shopping' ? '#2b6cb0' : '#e53e3e') : '#718096', border: 'none', borderRadius: '20px', cursor: 'pointer', fontWeight: 600, outline: 'none', fontSize: '16px', transition: 'background 0.2s' });
 
-  const renderSmartDescription = (exp) => {
-    const desc = exp.description;
-    if (!desc) return <span style={{ color: '#a0aec0', fontWeight: 'normal' }}>無明細</span>;
-    try {
-      const details = JSON.parse(desc);
-      if (details && details.store_name) {
-        return (
-          <div
-            onClick={() => { setReceiptModalData({ receipt_details: details, image_url: exp.image_url, currency: exp.currency }); setIsReceiptModalForPreview(false); }}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', cursor: 'pointer', color: '#2b6cb0', backgroundColor: '#ebf8ff', padding: '4px 10px', borderRadius: '8px', border: '1px solid #bee3f8', maxWidth: '100%', boxSizing: 'border-box' }}
-            title="點擊查看詳細收據與照片"
-          >
-            <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', fontWeight: 600 }}>{details.store_name}</span>
-            <span style={{ fontSize: '0.85em', flexShrink: 0, color: '#3182ce' }}>({details.items?.length || 0}項)</span>
-          </div>
-        );
-      }
-    } catch {
-      // JSON 解析失敗時保留原始文字描述。
-    }
-    return <span style={{ color: '#2d3748', fontWeight: 600, display: '-webkit-box', WebkitLineClamp: 1, WebkitBoxOrient: 'vertical', overflow: 'hidden', wordBreak: 'break-all' }}>{desc}</span>;
-  };
-
   const renderDayColumn = (day, title = null) => {
     const dayItems = items.filter(item => item.day_number === day).sort((a, b) => a.order_index - b.order_index);
     const isWishlist = day === 0;
     return (
-      <div key={`day-container-${day}`} style={{ width: '100%', backgroundColor: isWishlist ? '#ebf8ff' : '#e2e8f0', borderRadius: '16px', padding: isWishlist ? '0' : '15px', boxSizing: 'border-box', marginBottom: isWishlist ? '12px' : '25px' }}>
+      <div key={`day-container-${day}`} id={day > 0 ? `itinerary-day-${day}` : undefined} style={{ width: '100%', backgroundColor: isWishlist ? '#ebf8ff' : '#e2e8f0', borderRadius: '16px', padding: isWishlist ? '0' : '15px', boxSizing: 'border-box', marginBottom: isWishlist ? '12px' : '25px' }}>
         {isWishlist ? <button type="button" className="wishlist-toggle" aria-expanded={wishlistExpanded} aria-controls="wishlist-items" disabled={dragActive} onClick={() => { if (!dragActiveRef.current) setWishlistExpanded(value => !value); }}>
           <span><Bookmark aria-hidden="true" /> 願望清單 {dayItems.length}</span>{wishlistExpanded ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
         </button> : <div className="day-section-header">
-          <span className="day-section-title" style={{ color: '#4a5568' }}>{title || `Day ${day} (${getDisplayDate(currentTrip.start_date, day)})`}</span>
-            <button className="day-section-total" onClick={() => { setActiveTab('expenses'); setExpenseFilterDay(day); }}><Wallet aria-hidden="true" /> {getDailyTotalTwdExpense(day).toLocaleString()} TWD</button>
+          <span className="day-section-title" style={{ color: '#4a5568' }}>{title || `Day ${day} (${getDisplayDate(currentTrip.start_date, day)})`}{day === todayDay && <span className="today-badge">今天</span>}</span>
+            <button className="day-section-total" onClick={() => { changeTab('expenses'); setExpenseFilterDay(day); }}><Wallet aria-hidden="true" /> {getDailyTotalTwdExpense(day).toLocaleString()} TWD</button>
         </div>}
         <div id={isWishlist ? 'wishlist-items' : undefined} hidden={isWishlist && !wishlistExpanded} className={isWishlist ? 'wishlist-content' : undefined}>
         <Droppable droppableId={`day-${day}`} isDropDisabled={isWishlist && !wishlistExpanded}>
@@ -645,7 +884,7 @@ function App() {
                                   {item.start_time && <span style={{ fontSize: '0.85em', fontWeight: 600, background: '#f0f4f8', color: '#4a5568', padding: '2px 6px', borderRadius: '4px', flexShrink: 0 }}>{item.start_time}</span>}
                                   <strong style={{ fontSize: '1.1em', color: '#2d3748', fontWeight: 600, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', wordBreak: 'break-word' }}>{item.content}</strong>
                                 </div>
-                                {item.memo?.trim() && <div className="itinerary-note"><StickyNote aria-hidden="true" /><span>{item.memo}</span></div>}
+                                {item.memo?.trim() && <ItineraryNote memo={item.memo} expanded={Boolean(expandedNotes[item.id])} onToggle={() => setExpandedNotes(previous => ({ ...previous, [item.id]: !previous[item.id] }))} />}
                               </div>
 
                               {item.map_url && (
@@ -715,6 +954,9 @@ function App() {
               <button type="submit" style={{ padding: '12px', backgroundColor: '#3182ce', color: 'white', border: 'none', borderRadius: '8px', cursor: 'pointer', fontWeight: 600, fontSize: '16px', boxSizing: 'border-box', width: '100%', marginTop: '5px' }}>新增行程</button>
             </form>
           </div>
+          {lobbyStatus === 'loading' && <LoadingSkeleton kind="lobby" />}
+          {lobbyStatus === 'error' && <div role="alert">無法載入旅程。<button type="button" onClick={() => { setLobbyStatus('loading'); fetchTrips(); }}>重試</button></div>}
+          {lobbyStatus === 'empty' && <div className="empty-state">目前沒有旅程。</div>}
           <ul style={{ listStyle: 'none', padding: 0, margin: 0 }}>
             {trips.map(trip => (
               <li key={trip.id} style={{ marginBottom: '15px' }}>
@@ -773,7 +1015,7 @@ function App() {
   }
 
   return (
-    <div style={{ minHeight: '100vh', backgroundColor: '#f0f4f8', fontFamily: '"Segoe UI", sans-serif', position: 'relative' }}>
+    <div className="trip-view" style={{ backgroundColor: '#f0f4f8', fontFamily: '"Segoe UI", sans-serif', position: 'relative' }}>
 
       {requestError && <div role="alert">{requestError} <button type="button" onClick={() => setRequestError('')}>關閉</button></div>}
 
@@ -820,6 +1062,7 @@ function App() {
       {receiptModalData && (
         <div className="dialog-backdrop" style={{ backgroundColor: 'rgba(0,0,0,0.75)', zIndex: 1000 }}>
           <div ref={receiptDialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="收據內容" className="dialog-panel" style={{ backgroundColor: '#ffffff', width: '100%', maxWidth: '400px', borderRadius: '16px', overflow: 'hidden', boxShadow: '0 20px 40px rgba(0,0,0,0.3)', display: 'flex', flexDirection: 'column', position: 'relative' }}>
+            {isReceiptModalForPreview && requestError && <div role="alert" style={{ padding: '12px', color: '#c53030' }}>{requestError}</div>}
             {(receiptModalData.receipt_image || receiptModalData.image_url) && (
               <div style={{ width: '100%', height: '35vh', backgroundColor: '#e2e8f0', display: 'flex', justifyContent: 'center', alignItems: 'center', position: 'relative' }}>
                 {receiptModalData.receipt_image ? (
@@ -831,7 +1074,7 @@ function App() {
               </div>
             )}
             <div style={{ backgroundColor: '#48bb78', color: 'white', padding: '15px 20px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, fontSize: '1.2em', fontWeight: 600 }}>{isReceiptModalForPreview ? '確認收據內容' : '收據說明'}</h3>
+              <h3 style={{ margin: 0, fontSize: '1.2em', fontWeight: 600 }}>{isReceiptModalForPreview ? '辨識完成，請確認資料' : '收據說明'}</h3>
               {!receiptModalData.receipt_image && !receiptModalData.image_url && (
                 <button aria-label="關閉收據" onClick={() => setReceiptModalData(null)} style={{ background: 'rgba(255,255,255,0.2)', border: 'none', color: 'white', width: '44px', height: '44px', borderRadius: '50%', cursor: 'pointer', display: 'flex', alignItems: 'center', justifyContent: 'center', outline: 'none' }}><X aria-hidden="true" /></button>
               )}
@@ -884,8 +1127,10 @@ function App() {
         </div>
       )}
 
+      {detailExpense && <ExpenseDetail expense={detailExpense} trip={currentTrip} canEdit={canEdit} token={token} baseUrl={BASE_URL} error={requestError} suspended={Boolean(receiptModalData)} onClose={() => setDetailExpense(null)} onEdit={() => editExpense(detailExpense)} onDelete={() => deleteExpense(detailExpense.id)} onEnlarge={() => { setReceiptModalData({ image_url: detailExpense.image_url }); setIsReceiptModalForPreview(false); }} />}
+
       {/* 頂部導覽列 */}
-      <div style={{ backgroundColor: '#ffffff', padding: '15px 20px', boxShadow: '0 2px 15px rgba(0,0,0,0.05)', position: 'sticky', top: 0, zIndex: 10, boxSizing: 'border-box' }}>
+      <div ref={headerRef} style={{ backgroundColor: '#ffffff', padding: '15px 20px', boxShadow: '0 2px 15px rgba(0,0,0,0.05)', position: 'sticky', top: 0, zIndex: 10, boxSizing: 'border-box' }}>
         <div style={{ maxWidth: '800px', margin: '0 auto' }}>
 
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '15px' }}>
@@ -905,39 +1150,48 @@ function App() {
             </div>
           </div>
 
-          <div role="status" style={{ textAlign: 'center', color: '#718096', fontSize: '0.8em', marginBottom: '8px' }}>{syncStatus}</div>
-          <div style={{ display: 'flex', justifyContent: 'center', gap: '10px' }}>
-            <button onClick={() => { if (activeTab !== 'itinerary') setWishlistExpanded(false); setActiveTab('itinerary'); }} style={getTabStyle('itinerary')}>行程看板</button>
-            <button onClick={() => setActiveTab('shopping')} style={getTabStyle('shopping')}>購物清單</button>
-            <button onClick={() => setActiveTab('expenses')} style={getTabStyle('expenses')}>記帳本</button>
+          <div role="status" style={{ textAlign: 'center', color: '#718096', fontSize: '0.8em', marginBottom: '8px' }}><span className={`sync-dot ${socketState}`} aria-label={socketState === 'connected' ? '已連線' : socketState === 'connecting' ? '重新連線中' : '未連線'} /> {syncStatus}</div>
+          <div className="desktop-tabs" style={{ justifyContent: 'center', gap: '10px' }}>
+            <button onClick={() => changeTab('itinerary')} style={getTabStyle('itinerary')}>行程看板</button>
+            <button onClick={() => changeTab('shopping')} style={getTabStyle('shopping')}>購物清單</button>
+            <button onClick={() => changeTab('expenses')} style={getTabStyle('expenses')}>記帳本</button>
           </div>
+          {activeTab === 'itinerary' && <DayNavigation totalDays={totalDays} selected={browseDay} today={todayDay} displayDate={day => getDisplayDate(currentTrip.start_date, day)} onSelect={jumpToDay} />}
 
         </div>
       </div>
 
-      <div style={{ padding: '20px 15px', maxWidth: '800px', margin: '0 auto', boxSizing: 'border-box' }}>
+      <div className="tab-page">
+        <div className="tab-page-content">
 
         {/* ================= 行程分頁 ================= */}
         {activeTab === 'itinerary' && (
           <>
             {canEdit && (
-              <form onSubmit={handleAddItem} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '30px', backgroundColor: '#ffffff', padding: '20px', borderRadius: '12px', boxShadow: '0 4px 6px rgba(0,0,0,0.02)', boxSizing: 'border-box' }}>
+              <AddSheet open={addSheetOpen} onClose={() => setAddSheetOpen(false)} title="新增行程" error={requestError} suspended={Boolean(receiptModalData)}><form onSubmit={handleAddItem} style={{ display: 'flex', flexDirection: 'column', gap: '10px', marginBottom: '30px', backgroundColor: '#ffffff', padding: '20px', borderRadius: '12px', boxShadow: '0 4px 6px rgba(0,0,0,0.02)', boxSizing: 'border-box' }}>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
                   <select value={selectedDay} onChange={e => setSelectedDay(Number(e.target.value))} style={{ padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0', fontWeight: 600, color: '#2d3748', backgroundColor: '#f8fafc', flex: '1 1 100px', outline: 'none', fontSize: '16px', boxSizing: 'border-box' }}><option value={0}>願望清單</option>{Array.from({ length: totalDays }, (_, i) => i + 1).map(day => (<option key={day} value={day}>第 {day} 天</option>))}</select>
                   <select value={newItemForm.category} onChange={e => setNewItemForm({ ...newItemForm, category: e.target.value })} style={{ padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0', outline: 'none', backgroundColor: '#fff', fontSize: '16px', flex: '1 1 100px', boxSizing: 'border-box' }}>{ITEM_CATEGORIES.map(c => <option key={c.name} value={c.name}>{c.name}</option>)}</select>
                   <div style={{ display: 'flex', alignItems: 'center', backgroundColor: '#fff', border: '1px solid #e2e8f0', borderRadius: '8px', padding: '0 10px', flex: '1 1 120px', boxSizing: 'border-box' }}><Clock3 aria-hidden="true" /><input type="time" value={newItemForm.start_time} onChange={e => setNewItemForm({ ...newItemForm, start_time: e.target.value })} style={{ border: 'none', outline: 'none', padding: '12px 5px', width: '100%', backgroundColor: 'transparent', fontSize: '16px', boxSizing: 'border-box' }} /></div>
                 </div>
                 <input type="text" placeholder="想去的景點..." value={newItemForm.content} onChange={e => setNewItemForm({ ...newItemForm, content: e.target.value })} required style={{ width: '100%', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0', outline: 'none', fontSize: '16px', boxSizing: 'border-box' }} />
-                {newItemForm.content.trim() && <input type="url" placeholder="Google Map 連結 (選填)" value={newItemForm.map_url} onChange={e => setNewItemForm({ ...newItemForm, map_url: e.target.value })} style={{ width: '100%', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0', outline: 'none', fontSize: '16px', boxSizing: 'border-box' }} />}
+                {(newItemForm.content.trim() || newItemForm.map_url || newItemForm.memo) && <>
+                  <input type="url" placeholder="Google Map 連結 (選填)" value={newItemForm.map_url} onChange={e => setNewItemForm({ ...newItemForm, map_url: e.target.value })} style={{ width: '100%', padding: '12px', borderRadius: '8px', border: '1px solid #e2e8f0', outline: 'none', fontSize: '16px', boxSizing: 'border-box' }} />
+                  <ItineraryMemo value={newItemForm.memo} onChange={e => setNewItemForm({ ...newItemForm, memo: e.target.value })} sheetOpen={addSheetOpen} />
+                </>}
                 <button type="submit" style={{ padding: '12px', backgroundColor: '#38b2ac', color: 'white', border: 'none', borderRadius: '8px', cursor: 'pointer', fontWeight: 600, fontSize: '16px', boxSizing: 'border-box', width: '100%' }}>＋ 加入</button>
-              </form>
+              </form></AddSheet>
             )}
+            {loadStatus.items === 'empty' && canEdit && <div className="empty-state empty-add-hint">尚無行程，點擊右下角＋新增。</div>}
+            {loadStatus.items === 'loading' && <LoadingSkeleton kind="itinerary" />}
+            {loadStatus.items === 'error' && <div role="alert">無法載入行程。<button type="button" onClick={() => { setLoadStatus(previous => ({ ...previous, items: 'loading' })); fetchItems(currentTrip.id); }}>重試</button></div>}
+            {(loadStatus.items === 'success' || loadStatus.items === 'empty') &&
             <DragDropContext onBeforeCapture={() => { dragActiveRef.current = true; setDragActive(true); }} onDragEnd={result => { dragActiveRef.current = false; setDragActive(false); onDragEnd(result); }}>
               <div style={{ display: 'flex', flexDirection: 'column' }}>
                 {renderDayColumn(0, '願望清單')}
                 {Array.from({ length: totalDays }, (_, i) => i + 1).map(day => renderDayColumn(day))}
               </div>
-            </DragDropContext>
+            </DragDropContext>}
           </>
         )}
 
@@ -945,9 +1199,11 @@ function App() {
         {activeTab === 'shopping' && (
           <div style={{ backgroundColor: '#ffffff', padding: '25px', borderRadius: '16px', boxShadow: '0 10px 30px rgba(0,0,0,0.05)', boxSizing: 'border-box' }}>
             <h2 style={{ color: '#2c7a7b', marginTop: 0, fontWeight: 600 }}><ShoppingCart aria-hidden="true" /> 購物清單</h2>
+            {shoppingItems.length > 0 && <div className="shopping-progress"><span>已購買 {shoppingItems.filter(item => item.is_bought).length} / {shoppingItems.length}</span><progress aria-label="購物進度" value={shoppingItems.filter(item => item.is_bought).length} max={shoppingItems.length} /></div>}
+            <div className="shopping-mode" role="group" aria-label="購物清單顯示方式"><button type="button" aria-pressed={shoppingMode === 'general'} onClick={() => setShoppingMode('general')}>一般清單</button><button type="button" aria-pressed={shoppingMode === 'location'} onClick={() => setShoppingMode('location')}>依地點分組</button></div>
 
             {canEdit && (
-              <form onSubmit={handleAddShop} style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '25px', background: '#f0f9ff', padding: '20px', borderRadius: '12px', border: '1px solid #bae3ff', boxSizing: 'border-box' }}>
+              <AddSheet open={addSheetOpen} onClose={() => setAddSheetOpen(false)} title="新增購物項目" error={requestError} suspended={Boolean(receiptModalData)}><form onSubmit={handleAddShop} style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '25px', background: '#f0f9ff', padding: '20px', borderRadius: '12px', border: '1px solid #bae3ff', boxSizing: 'border-box' }}>
                 <input type="text" placeholder="想買什麼？ (如: 防曬乳)" value={newShopForm.name} onChange={e => setNewShopForm({ ...newShopForm, name: e.target.value })} required style={{ width: '100%', padding: '12px', borderRadius: '8px', border: '1px solid #cbd5e0', outline: 'none', fontSize: '16px', boxSizing: 'border-box' }} />
                 <div className="shopping-extra-fields" hidden={!newShopForm.name.trim()}>
                 <input type="text" placeholder="哪裡買？ (如: 機場免稅店)" value={newShopForm.location} onChange={e => setNewShopForm({ ...newShopForm, location: e.target.value })} style={{ width: '100%', padding: '12px', borderRadius: '8px', border: '1px solid #cbd5e0', outline: 'none', fontSize: '16px', boxSizing: 'border-box' }} />
@@ -957,11 +1213,13 @@ function App() {
                   <button type="submit" style={{ flex: '1 1 120px', padding: '12px', backgroundColor: '#38b2ac', color: 'white', border: 'none', borderRadius: '8px', fontWeight: 600, outline: 'none', cursor: 'pointer', fontSize: '16px', boxSizing: 'border-box' }}>＋ 新增</button>
                 </div>
                 </div>
-              </form>
+              </form></AddSheet>
             )}
 
+            {loadStatus.shopping === 'loading' && <LoadingSkeleton kind="shopping" />}
+            {loadStatus.shopping === 'error' && <div role="alert">無法載入購物清單。<button type="button" onClick={() => { setLoadStatus(previous => ({ ...previous, shopping: 'loading' })); fetchShopping(currentTrip.id); }}>重試</button></div>}
             <ul style={{ listStyle: 'none', padding: 0 }}>
-              {Array.isArray(shoppingItems) && shoppingItems.map(item => (
+              {shoppingRows.map(({ item, heading, location, group }) => heading ? <li key={`heading-${location === null ? 'unspecified' : `location-${location}`}`} className="shopping-group-heading"><strong>{location ?? '未指定地點'}</strong><span>已購買 {group.filter(entry => entry.is_bought).length} / {group.length}</span></li> : (
                 <li key={item.id} style={{ marginBottom: '10px', opacity: item.is_bought ? 0.6 : 1 }}>
                   {editingShopId === item.id ? (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', width: '100%', backgroundColor: '#f8fafc', padding: '15px', borderRadius: '12px', border: '1px solid #e2e8f0', boxSizing: 'border-box' }}>
@@ -986,7 +1244,7 @@ function App() {
                           <input type="checkbox" checked={item.is_bought} onChange={() => toggleBoughtStatus(item)} disabled={!canEdit} style={{ width: '22px', height: '22px', cursor: canEdit ? 'pointer' : 'default', accentColor: '#38b2ac', flexShrink: 0 }} />
                           {item.image_url && <AuthenticatedImage imageUrl={item.image_url} token={token} baseUrl={BASE_URL} alt="商品" style={{ width: '45px', height: '45px', borderRadius: '6px', objectFit: 'cover', border: '1px solid #ddd', flexShrink: 0 }} />}
                           <div style={{ flex: 1, minWidth: 0, textDecoration: item.is_bought ? 'line-through' : 'none' }}>
-                            <strong style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', color: '#2d3748', fontSize: '1.05em', wordBreak: 'break-word' }}>{item.name}</strong>
+                            <strong style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden', color: item.is_bought ? '#718096' : '#2d3748', fontSize: '1.05em', wordBreak: 'break-word' }}>{item.name}</strong>
                             {item.location && <span style={{ fontSize: '0.85em', color: '#718096', display: '-webkit-box', WebkitLineClamp: 1, WebkitBoxOrient: 'vertical', overflow: 'hidden', wordBreak: 'break-word', marginTop: '4px' }}><MapPin aria-hidden="true" /> {item.location}</span>}
                           </div>
                         </div>
@@ -995,7 +1253,7 @@ function App() {
                   )}
                 </li>
               ))}
-              {shoppingItems.length === 0 && <div style={{ textAlign: 'center', color: '#a0aec0', padding: '20px 0' }}>清單空空的！</div>}
+              {loadStatus.shopping === 'empty' && <li style={{ textAlign: 'center', color: '#a0aec0', padding: '20px 0' }}>清單空空的！{canEdit && <span className="empty-add-hint">點擊右下角＋新增購物項目</span>}</li>}
             </ul>
           </div>
         )}
@@ -1003,7 +1261,7 @@ function App() {
         {/* ================= 記帳分頁 ================= */}
         {activeTab === 'expenses' && (
           <div style={{ backgroundColor: '#ffffff', padding: '25px', borderRadius: '16px', boxShadow: '0 10px 30px rgba(0,0,0,0.05)', boxSizing: 'border-box' }}>
-            <section className="expense-summary">
+            {loadStatus.expenses !== 'loading' && loadStatus.expenses !== 'error' && <section className="expense-summary">
               <button type="button" className="expense-summary-toggle" aria-expanded={expenseSummaryExpanded} aria-controls="expense-summary-details" onClick={() => setExpenseSummaryExpanded(value => !value)}>
                 <span className="expense-summary-heading">
                   <strong>目前總花費</strong>
@@ -1024,9 +1282,9 @@ function App() {
                 </div>}
                 </>}
               </div>
-            </section>
+            </section>}
 
-            <label className="expense-currency-select">預設幣別：
+            <AddSheet open={addSheetOpen} onClose={closeAddSheet} title="新增記帳" error={requestError} suspended={Boolean(receiptModalData)}><label className="expense-currency-select">預設幣別：
               <select value={baseCurrency} onChange={e => setBaseCurrency(e.target.value)}>
                 {CURRENCY_OPTIONS.map(cur => (<option key={cur.code} value={cur.code}>{cur.label}</option>))}
               </select>
@@ -1035,8 +1293,8 @@ function App() {
             {canEdit && (
               <>
                 <div style={{ marginBottom: '15px' }}>
-                  <label style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '15px', backgroundColor: isScanning ? '#e2e8f0' : '#e6fffa', color: isScanning ? '#718096' : '#234e52', borderRadius: '12px', border: `2px dashed ${isScanning ? '#cbd5e0' : '#319795'}`, cursor: isScanning ? 'not-allowed' : 'pointer', fontWeight: 600, fontSize: '16px', transition: 'all 0.3s' }}>
-                    {isScanning ? <><Bot aria-hidden="true" /> AI 正在看發票中...</> : <><Sparkles aria-hidden="true" /> AI 自動掃描發票</>}
+                  <label aria-busy={isScanning} style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '15px', backgroundColor: isScanning ? '#e2e8f0' : '#e6fffa', color: isScanning ? '#4a5568' : '#234e52', borderRadius: '12px', border: `2px dashed ${isScanning ? '#cbd5e0' : '#319795'}`, cursor: isScanning ? 'not-allowed' : 'pointer', fontWeight: 600, fontSize: '16px', transition: 'all 0.3s' }}>
+                    {isScanning ? <span className="ai-scan-status" role="status" aria-live="polite"><span><Bot aria-hidden="true" /> AI 正在辨識收據。</span><small>正在擷取商品明細、金額及消費日期。</small><i aria-hidden="true" /></span> : <><Sparkles aria-hidden="true" /> AI 自動掃描發票</>}
                     <input className="visually-hidden-file" type="file" accept="image/*" capture="environment" onChange={handleAIScan} disabled={isScanning} />
                   </label>
                 </div>
@@ -1054,11 +1312,11 @@ function App() {
                   <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                     <label htmlFor="receipt-upload" style={{ flex: 1, padding: '12px', backgroundColor: newExpense.receipt_image ? '#ebf8ff' : '#fff', color: newExpense.receipt_image ? '#2b6cb0' : '#4a5568', borderRadius: '8px', border: newExpense.receipt_image ? '1px solid #3182ce' : '1px dashed #cbd5e0', textAlign: 'center', cursor: 'pointer', fontWeight: 600, fontSize: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box' }}>{newExpense.receipt_image ? '照片已準備' : '附加發票照'}</label>
                     <input id="receipt-upload" className="visually-hidden-file" type="file" accept="image/*" capture="environment" onChange={e => setNewExpense({ ...newExpense, receipt_image: e.target.files[0] })} />
-                    <button type="submit" style={{ flex: 1, padding: '12px', backgroundColor: '#f56565', color: 'white', border: 'none', borderRadius: '8px', fontWeight: 600, cursor: 'pointer', outline: 'none', fontSize: '16px', boxSizing: 'border-box' }}>＋ 記一筆</button>
+                    <button type="submit" disabled={isScanning} style={{ flex: 1, padding: '12px', backgroundColor: '#f56565', color: 'white', border: 'none', borderRadius: '8px', fontWeight: 600, cursor: 'pointer', outline: 'none', fontSize: '16px', boxSizing: 'border-box' }}>＋ 記一筆</button>
                   </div>
                 </form>
               </>
-            )}
+            )}</AddSheet>
 
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', padding: '0 5px' }}>
               <h3 style={{ margin: 0, color: '#2d3748', fontSize: '1.1em', fontWeight: 600 }}><ReceiptText aria-hidden="true" /> 收據紀錄</h3>
@@ -1069,9 +1327,12 @@ function App() {
               </select>
             </div>
 
+            {loadStatus.expenses === 'loading' && <LoadingSkeleton kind="expenses" />}
+            {loadStatus.expenses === 'error' && <div role="alert">無法載入收據。<button type="button" onClick={() => { setLoadStatus(previous => ({ ...previous, expenses: 'loading' })); fetchExpenses(currentTrip.id); }}>重試</button></div>}
             <ul style={{ listStyle: 'none', padding: 0 }}>
               {filteredExpenses.map((exp, index) => {
-                const isSmartExp = (() => { try { return !!JSON.parse(exp.description)?.store_name; } catch { return false; } })();
+                const details = parseReceiptDescription(exp.description).details;
+                const title = details?.store_name || details?.items.find(item => typeof item.name === 'string' && item.name.trim())?.name || receiptTitle(exp);
                 return (
                   <li key={exp.id} style={{ marginBottom: '10px' }}>
                     {expenseFilterDay === -1 && (index === 0 || filteredExpenses[index - 1].day_number !== exp.day_number) && <h4>{exp.day_number === 0 ? '事前預約 / 門票' : `Day ${exp.day_number} (${getDisplayDate(currentTrip.start_date, exp.day_number)})`}</h4>}
@@ -1093,62 +1354,36 @@ function App() {
                     ) : (
                       <SwipeableItem
                         canEdit={canEdit}
-                        onEdit={() => { setEditingExpenseId(exp.id); setEditExpenseForm(exp); }}
+                        onEdit={() => editExpense(exp)}
                         onDelete={() => deleteExpense(exp.id)}
                         isOpen={openSwipeId === `exp-${exp.id}`}
                         onOpen={() => setOpenSwipeId(`exp-${exp.id}`)}
                         onClose={() => setOpenSwipeId(null)}
                       >
-                        <div className="expense-row" style={{ display: 'flex', alignItems: 'center', padding: '12px 16px', backgroundColor: '#ffffff', boxSizing: 'border-box' }}>
-
-                          <div style={{ fontSize: '1.5em', marginRight: '12px', flexShrink: 0, width: '42px', height: '42px', backgroundColor: '#f8fafc', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', border: '1px solid #e2e8f0' }}>
-                            {EXPENSE_CATEGORIES.find(c => c.name === exp.category)?.icon || <CircleHelp aria-hidden="true" />}
-                          </div>
-
-                          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: '4px' }}>
-                            <div style={{ fontSize: '1.05em', lineHeight: '1.2' }}>
-                              {renderSmartDescription(exp)}
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.8em', color: '#718096' }}>
-                              <span>{exp.category}</span>
-                              <span style={{ fontSize: '0.6em' }}>●</span>
-                              <span style={{ fontWeight: exp.day_number === 0 ? 600 : 'normal', color: exp.day_number === 0 ? '#3182ce' : 'inherit' }}>
-                                {exp.day_number === 0 ? '事前預約' : `Day ${exp.day_number}`}
-                              </span>
-                            </div>
-                          </div>
-
-                          <div className="expense-amount" style={{ textAlign: 'right', marginLeft: '10px', flexShrink: 0, display: 'flex', flexDirection: 'column', alignItems: 'flex-end', justifyContent: 'center' }}>
-                            <strong style={{ color: '#e53e3e', fontSize: '1.15em', lineHeight: '1.1' }}>
-                              {Number(exp.amount).toLocaleString()} <span style={{ fontSize: '0.6em', color: '#a0aec0' }}>{exp.currency || 'JPY'}</span>
-                            </strong>
-                            <span style={{ fontSize: '0.8em', color: '#a0aec0', marginTop: '4px' }}>
-                              ≈ {exp.twd_amount != null ? Number(exp.twd_amount).toLocaleString() : '---'} TWD
-                            </span>
-                            {['fallback', 'stale_cache'].includes(exp.rate_source) && <span style={{ fontSize: '0.75em', color: '#718096' }}>估算匯率</span>}
-                            {exp.image_url && !isSmartExp && (
-                              <button
-                                type="button"
-                                onClick={() => { setReceiptModalData({ image_url: exp.image_url }); setIsReceiptModalForPreview(false); }}
-                                onTouchStart={(e) => e.stopPropagation()}
-                                onMouseDown={(e) => e.stopPropagation()}
-                                style={{ textDecoration: 'none', marginTop: '4px', fontSize: '0.75em', backgroundColor: '#edf2f7', color: '#4a5568', padding: '2px 6px', borderRadius: '4px', border: 'none', cursor: 'pointer' }}
-                              >
-                                <ImageIcon aria-hidden="true" /> 照片
-                              </button>
-                            )}
-                          </div>
-
-                        </div>
+                        <button type="button" className="expense-row" onClick={() => { setRequestError(''); setDetailExpense(exp); }}>
+                          <span className="expense-icon">{EXPENSE_CATEGORIES.find(c => c.name === exp.category)?.icon || <CircleHelp aria-hidden="true" />}</span>
+                          <span className="expense-copy"><strong className="expense-title">{title}</strong><span className="expense-meta">{exp.category}{expenseFilterDay !== -1 && ` · ${exp.day_number === 0 ? '事前預約' : `Day ${exp.day_number}`}`}{details?.items.length > 0 && ` · ${details.items.length} 項明細`} {exp.image_url && <ImageIcon aria-label="附有照片" />}</span></span>
+                          <span className="expense-amount"><strong>{Number(exp.amount).toLocaleString()} <small>{exp.currency || 'JPY'}</small></strong><span>≈ {exp.twd_amount != null ? Number(exp.twd_amount).toLocaleString() : '---'} TWD</span></span>
+                          <ChevronRight className="expense-chevron" aria-hidden="true" />
+                        </button>
                       </SwipeableItem>
                     )}
                   </li>
                 )
               })}
             </ul>
+            {(loadStatus.expenses === 'success' || loadStatus.expenses === 'empty') && filteredExpenses.length === 0 && <div className="empty-state">尚無收據紀錄。{canEdit && <span className="empty-add-hint">點擊右下角＋新增記帳</span>}</div>}
           </div>
         )}
+        </div>
       </div>
+      {canEdit && <button type="button" className={`add-fab ${activeTab}`} aria-label={activeTab === 'itinerary' ? '新增行程' : activeTab === 'shopping' ? '新增購物項目' : '新增記帳'} onClick={() => setAddSheetOpen(true)}>＋</button>}
+      <div className="success-toast" role="status" aria-live="polite">{toast && <span>{toast}</span>}</div>
+      <nav className="mobile-tabs" aria-label="行程頁面導覽">
+        <button type="button" className={activeTab === 'itinerary' ? 'active itinerary' : ''} aria-current={activeTab === 'itinerary' ? 'page' : undefined} onClick={() => changeTab('itinerary')}><CalendarDays aria-hidden="true" /><span>行程</span></button>
+        <button type="button" className={activeTab === 'shopping' ? 'active shopping' : ''} aria-current={activeTab === 'shopping' ? 'page' : undefined} onClick={() => changeTab('shopping')}><ShoppingCart aria-hidden="true" /><span>購物</span></button>
+        <button type="button" className={activeTab === 'expenses' ? 'active expenses' : ''} aria-current={activeTab === 'expenses' ? 'page' : undefined} onClick={() => changeTab('expenses')}><Wallet aria-hidden="true" /><span>記帳</span></button>
+      </nav>
     </div>
   )
 }

@@ -5,6 +5,8 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
     const [translateX, setTranslateX] = useState(0);
     const [isDragging, setIsDragging] = useState(false);
     const startXRef = useRef(0);
+    const startYRef = useRef(0);
+    const trackingRef = useRef(false);
     const currentTranslateXRef = useRef(0);
     const actionsRef = useRef(null);
     const foregroundRef = useRef(null);
@@ -35,26 +37,31 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
 
     useEffect(() => {
         if ((!isOpen || !canEdit) && !isDragging) {
+            // The parent can close this controlled item asynchronously.
+            // eslint-disable-next-line react-hooks/set-state-in-effect
             setTranslateX(0);
         }
     }, [isOpen, isDragging, canEdit]);
 
-    const handleStart = (clientX) => {
-        if (!canEdit) return;
+    const handleStart = (clientX, clientY = 0) => {
+        trackingRef.current = true;
         startXRef.current = clientX;
+        startYRef.current = clientY;
         currentTranslateXRef.current = translateX;
-        setIsDragging(true);
+        if (canEdit) setIsDragging(true);
         wasDraggedRef.current = false; // 每次開始動作時，先重置拖曳狀態
     };
 
-    const handleMove = (clientX) => {
-        if (!canEdit || !isDragging) return;
+    const handleMove = (clientX, clientY = 0) => {
+        if (!trackingRef.current) return;
         const diff = clientX - startXRef.current;
 
         // 如果移動距離大於 5 像素，就認定這是一次拖曳滑動，而不是點擊
-        if (Math.abs(diff) > 5) {
+        if (Math.abs(diff) > 5 || Math.abs(clientY - startYRef.current) > 5) {
             wasDraggedRef.current = true;
         }
+
+        if (!canEdit || !isDragging) return;
 
         let newX = currentTranslateXRef.current + diff;
         if (newX < MAX_SWIPE - 20) newX = MAX_SWIPE - 20;
@@ -63,6 +70,7 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
     };
 
     const handleEnd = () => {
+        trackingRef.current = false;
         if (!canEdit || !isDragging) return;
         setIsDragging(false);
 
@@ -87,6 +95,7 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
     const handleClickCapture = (e) => {
         // 情況 1：如果剛才發生過拖曳滑動，攔截點擊事件，不讓它傳到內層的 selectTrip
         if (wasDraggedRef.current) {
+            wasDraggedRef.current = false;
             e.stopPropagation();
             e.preventDefault();
             return;
@@ -101,11 +110,11 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
         }
     };
 
-    const onTouchStart = (e) => handleStart(e.touches[0].clientX);
-    const onTouchMove = (e) => handleMove(e.touches[0].clientX);
+    const onTouchStart = (e) => { if (e.touches.length === 1) handleStart(e.touches[0].clientX, e.touches[0].clientY); else { trackingRef.current = false; wasDraggedRef.current = true; } };
+    const onTouchMove = (e) => { if (e.touches.length === 1) handleMove(e.touches[0].clientX, e.touches[0].clientY); else { trackingRef.current = false; wasDraggedRef.current = true; } };
     const onTouchEnd = handleEnd;
-    const onMouseDown = (e) => handleStart(e.clientX);
-    const onMouseMove = (e) => handleMove(e.clientX);
+    const onMouseDown = (e) => handleStart(e.clientX, e.clientY);
+    const onMouseMove = (e) => handleMove(e.clientX, e.clientY);
     const onMouseUp = handleEnd;
     const onMouseLeave = handleEnd;
 
@@ -158,10 +167,12 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
                 onTouchStart={onTouchStart}
                 onTouchMove={onTouchMove}
                 onTouchEnd={onTouchEnd}
+                onTouchCancel={() => { trackingRef.current = false; setIsDragging(false); setTranslateX(currentTranslateXRef.current); }}
                 onMouseDown={onMouseDown}
                 onMouseMove={onMouseMove}
                 onMouseUp={onMouseUp}
                 onMouseLeave={onMouseLeave}
+                onKeyDown={() => { wasDraggedRef.current = false; }}
                 onClickCapture={handleClickCapture} // 💡 在這裡綁定防火牆
             >
                 {children}
