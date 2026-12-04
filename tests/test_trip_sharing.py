@@ -205,7 +205,7 @@ def test_editor_can_remove_viewer_and_revoke_own_invitation(client):
 
 
 def test_expired_and_legacy_invitation_rejected(client, app):
-    from datetime import UTC, datetime, timedelta
+    from datetime import datetime, timedelta, timezone
 
     from app import TripInvitation, db
 
@@ -216,7 +216,7 @@ def test_expired_and_legacy_invitation_rejected(client, app):
     with app.app_context():
         invitation = TripInvitation.query.one()
         assert invitation.token_hash != token
-        invitation.expires_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=1)
+        invitation.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)  # noqa: UP017 - Python 3.10
         db.session.commit()
     assert accept_share(client, viewer, token).status_code == 400
     assert accept_share(client, viewer, 'legacy.signed.token').status_code == 400

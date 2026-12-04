@@ -28,7 +28,23 @@ def test_upgrade_223c000_and_rollback(monkeypatch):
     env = {key: os.environ[key] for key in ('PATH', 'SYSTEMROOT', 'TEMP', 'TMP') if key in os.environ}
     env.update({'DATABASE_URL': url, 'PYTHONUTF8': '1', 'PYTHON_DOTENV_DISABLED': '1', 'JWT_SECRET_KEY': 'test-only-jwt-secret-at-least-32-bytes',
                 'SECRET_KEY': 'test-only-secret', 'INVITE_CODE': 'test-only-invite', 'ALLOWED_ORIGINS': ''})
-    script = "import sys; ns={'__name__':'legacy_upgrade_test','__file__':'app.py'}; exec(compile(sys.stdin.read(),'legacy_app.py','exec'),ns); app=ns['app']; ctx=app.app_context(); ctx.push(); ns['db'].create_all()"
+    script = """
+import sys
+import types
+
+# The historical app configures this unrelated SDK at import time.  Do not
+# stub models or migrations, and fail if the receipt endpoint is ever invoked.
+legacy_genai = types.ModuleType('google.generativeai')
+legacy_genai.configure = lambda **kwargs: None
+sys.modules['google.generativeai'] = legacy_genai
+
+ns = {'__name__': 'legacy_upgrade_test', '__file__': 'app.py'}
+exec(compile(sys.stdin.read(), 'legacy_app.py', 'exec'), ns)
+app = ns['app']
+ctx = app.app_context()
+ctx.push()
+ns['db'].create_all()
+"""
     legacy = subprocess.run([sys.executable, '-c', script], input=source, text=True, encoding='utf-8', cwd=root, env=env, capture_output=True, check=False)
     assert legacy.returncode == 0, legacy.stderr
     with engine.begin() as connection:

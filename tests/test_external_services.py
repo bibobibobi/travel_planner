@@ -2,6 +2,11 @@ import base64
 import io
 import json
 
+import httpx
+import pytest
+from google.genai import errors
+from PIL import Image
+
 import app as app_module
 
 INVITE_CODE = "test-invite-code"
@@ -95,28 +100,88 @@ def test_receipt_scan_rejects_a_missing_image_after_authentication(client):
 
 def test_receipt_scan_returns_the_mocked_gemini_result(client, monkeypatch):
     expected_result = {
-        "amount": "120",
+        "amount": "120.50",
         "category": "飲食",
         "date": "2026-01-01",
-        "receipt_details": {"store_name": "測試店家", "items": []},
+        "receipt_details": {"store_name": "測試店家", "items": [],
+                            "subtotal": 125.5, "discount": -5, "total": 120.5},
     }
 
     class FakeResponse:
         text = json.dumps(expected_result)
 
     class FakeModel:
-        def generate_content(self, _content, generation_config):
-            assert generation_config.response_mime_type == "application/json"
+        def generate_content(self, *, model, contents, config):
+            assert model == 'gemini-3.5-flash-lite'
+            assert contents[0].inline_data.mime_type == 'image/png'
+            assert config.response_mime_type == "application/json"
+            assert 'receipt_details' in config.response_json_schema['properties']
             return FakeResponse()
 
-    monkeypatch.setattr(
-        app_module.genai, "GenerativeModel", lambda _model_name: FakeModel()
-    )
+    class FakeClient:
+        def __init__(self, **kwargs):
+            assert kwargs['http_options'].timeout == 30000
+            self.models = FakeModel()
+        def __enter__(self): return self
+        def __exit__(self, *_args): pass
+
+    monkeypatch.setattr(app_module.genai, 'Client', FakeClient)
+    image = io.BytesIO()
+    Image.new('RGB', (2, 2), 'white').save(image, format='PNG')
+    image.seek(0)
     response = client.post(
         "/api/scan-receipt",
         headers=register_and_login(client),
-        data={"receipt_image": (io.BytesIO(ONE_PIXEL_PNG), "receipt.png")},
+        data={"receipt_image": (image, "receipt.png")},
     )
 
     assert response.status_code == 200
     assert response.get_json() == expected_result
+
+
+@pytest.mark.parametrize(('payload', 'status'), [
+    ('not json', 422),
+    (json.dumps({'amount': '12'}), 422),
+    (json.dumps({'amount': '13', 'category': '飲食', 'date': '', 'receipt_details':
+                 {'store_name': '', 'items': [], 'subtotal': 12, 'discount': 0, 'total': 12}}), 422),
+    (json.dumps({'amount': None, 'category': '飲食', 'date': '', 'receipt_details':
+                 {'store_name': '', 'items': [], 'subtotal': 12, 'discount': 0, 'total': None}}), 422),
+    (json.dumps({'amount': '12', 'category': '飲食', 'date': '', 'receipt_details':
+                 {'store_name': '', 'items': [], 'subtotal': 12, 'discount': 0, 'total': 12}}), 200),
+    (errors.ClientError(429, {'error': {'message': 'secret'}}), 429),
+    (errors.ClientError(404, {'error': {'message': 'secret'}}), 503),
+    (httpx.ReadTimeout('secret'), 504),
+    (httpx.ConnectError('secret'), 503),
+])
+def test_receipt_scan_handles_invalid_results_and_service_failures(client, monkeypatch, payload, status):
+    class FakeModels:
+        def generate_content(self, **_kwargs):
+            if isinstance(payload, Exception):
+                raise payload
+            return type('Response', (), {'text': payload})()
+    class FakeClient:
+        def __init__(self, **_kwargs): self.models = FakeModels()
+        def __enter__(self): return self
+        def __exit__(self, *_args): pass
+    monkeypatch.setattr(app_module.genai, 'Client', FakeClient)
+    image = io.BytesIO()
+    Image.new('RGB', (2, 2), 'white').save(image, format='PNG')
+    image.seek(0)
+    response = client.post('/api/scan-receipt', headers=register_and_login(client),
+                           data={'receipt_image': (image, 'receipt.png')})
+    assert response.status_code == status
+    assert 'secret' not in response.get_data(as_text=True)
+
+
+def test_receipt_scan_rejects_invalid_image_and_missing_key(client, monkeypatch):
+    headers = register_and_login(client)
+    response = client.post('/api/scan-receipt', headers=headers,
+                           data={'receipt_image': (io.BytesIO(b'not an image'), 'bad.png')})
+    assert response.status_code == 400
+    monkeypatch.delenv('GEMINI_API_KEY')
+    image = io.BytesIO()
+    Image.new('RGB', (2, 2), 'white').save(image, format='PNG')
+    image.seek(0)
+    response = client.post('/api/scan-receipt', headers=headers,
+                           data={'receipt_image': (image, 'receipt.png')})
+    assert response.status_code == 503
