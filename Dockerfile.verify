@@ -15,6 +15,9 @@ COPY deploy/server/*.py deploy/server/travel-release-policy.conf deploy/server/
 COPY .github/workflows/ci.yml .github/workflows/cd.yml .github/workflows/
 COPY tests/*.py tests/
 COPY verify/*.py verify/
+# Windows build contexts can mark every file executable. Only server entry points need it.
+RUN chmod 0644 *.py *.txt scripts/*.py tests/*.py verify/*.py deploy/server/* .github/workflows/*.yml \
+    && grep -l '^#!' deploy/server/*.py | xargs chmod 0755
 USER verifier
 ENV DATABASE_URL=sqlite://
 # Fail during the build if the allowlist omits an application or migration module.
