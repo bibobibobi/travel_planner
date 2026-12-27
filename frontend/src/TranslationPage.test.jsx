@@ -1,0 +1,238 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import App from './App'
+import { authClient } from './authClient'
+import { compressPhoto } from './translationUtils'
+
+vi.mock('socket.io-client', () => ({
+  io: () => ({ on() {}, off() {}, disconnect() {}, connect() {}, io: { on() {}, off() {} } }),
+}))
+
+const reply = (status, data) => ({ status, ok: status === 200, json: async () => data })
+const success = {
+  id: 'abc', schema_version: 1, type: 'product', target_language: 'zh-TW', status: 'partial',
+  warnings: ['部分模糊'], full_translation: [{ original: '<script>注入</script>', translation: '茶葉', image_index: 0 }],
+  result: { translated_name: '抹茶', original_name: 'Matcha', warnings: ['小心燙口'], ingredients: ['茶'],
+    allergens: [], nutrition: [], directions: [], ai_notes: ['帶有茶香'] },
+}
+const menu = {
+  ...success, status: 'complete', type: 'menu', warnings: [], exchange_rates: { JPY: { rate: 0.22, source: 'cache' } },
+  result: { sections: [{ translated_name: '主食', original_name: 'Food', items: [{
+    translated_name: '蕎麥麵', original_name: 'そば', currency: 'JPY', price_text: '¥800', price_amount: '800',
+    declared_allergens: ['蕎麥'], possible_allergens: ['蛋'], possible_ingredients: [], declared_ingredients: [], notes: [],
+    options: [{ original_name: '大', translated_name: '大份', currency: 'JPY', price_text: '900–950', price_amount: null }],
+  }] }] },
+}
+const image = () => new File(['image'], 'test.jpg', { type: 'image/jpeg' })
+const click = name => fireEvent.click(screen.getByRole('button', { name }))
+const pick = (n = 1, label = '從相簿選取') =>
+  fireEvent.change(screen.getByLabelText(label), { target: { files: Array.from({ length: n }, image) } })
+const opened = () => click(/旅行翻譯/)
+const translate = vi.fn()
+const draw = vi.fn()
+const encode = vi.fn()
+const refresh = vi.fn()
+
+async function start(trips = []) {
+  window.fetch.mockImplementation(async (url, options) => {
+    if (url.endsWith('/csrf')) return reply(200, { csrf_token: 'csrf' })
+    if (url.endsWith('/refresh')) return refresh()
+    if (url.endsWith('/translate')) return translate(options)
+    if (url.endsWith('/trips')) return reply(200, trips)
+    return reply(200, [])
+  })
+  render(<App />)
+  await screen.findByText(trips.length ? trips[0].title : '目前沒有旅程。')
+  opened()
+}
+
+beforeEach(() => {
+  let id = 0
+  vi.stubGlobal('fetch', vi.fn())
+  vi.stubGlobal('Image', class {
+    naturalWidth = 4000
+    naturalHeight = 2000
+    decode() { return Promise.resolve() }
+    removeAttribute() {}
+  })
+  URL.createObjectURL = vi.fn(() => 'blob:' + ++id)
+  URL.revokeObjectURL = vi.fn()
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  HTMLDialogElement.prototype.close = function () { this.open = false }
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: draw, fillRect: vi.fn() })
+  vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(encode)
+  encode.mockReset().mockImplementation(cb => cb(new Blob(['test'], { type: 'image/jpeg' })))
+  draw.mockClear()
+  translate.mockReset().mockResolvedValue(reply(200, success))
+  refresh.mockReset().mockResolvedValue(reply(200, { access_token: 'valid' }))
+  vi.spyOn(window, 'confirm').mockReturnValue(true)
+})
+afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
+it('沒有旅程也可拍照、替換、移動、放大及刪除，主動開始才按順序送出', async () => {
+  await start()
+  expect(screen.getByLabelText('拍照').getAttribute('capture')).toBe('environment')
+  pick(1, '拍照')
+  pick(2)
+  click('放大照片 2')
+  click('放大')
+  expect(screen.getByAltText('翻譯原圖').getAttribute('src')).toBe('blob:2')
+  click('關閉')
+  pick(1, '替換照片 2')
+  click('上移照片 2')
+  click('刪除照片 3')
+  expect(URL.revokeObjectURL.mock.calls).toEqual([['blob:2'], ['blob:3']])
+  expect(translate).not.toHaveBeenCalled()
+  click('開始翻譯')
+  await screen.findByText('部分辨識成功')
+  expect(draw.mock.calls.map(([img]) => img.src)).toEqual(['blob:4', 'blob:1'])
+  const options = translate.mock.calls[0][0]
+  expect(options.headers.has('Authorization')).toBe(true)
+  expect(options.body.get('mode')).toBe('product')
+  expect(options.body.getAll('images')).toHaveLength(2)
+  expect(screen.getByText('小心燙口')).toBeTruthy()
+  expect(screen.queryByText('營養標示')).toBeNull()
+  expect(screen.getByText('AI 補充解讀')).toBeTruthy()
+  for (const storage of [localStorage, sessionStorage]) {
+    expect(JSON.stringify(storage)).not.toMatch(/blob:|抹茶|Matcha/)
+  }
+  fireEvent.click(screen.getByText('完整原文與譯文'))
+  expect(screen.getByText('<script>注入</script>').tagName).toBe('P')
+  const writeText = vi.fn()
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  click('複製譯文')
+  await screen.findByText('已複製譯文')
+  expect(writeText).toHaveBeenCalledWith('茶葉')
+  window.confirm.mockReturnValueOnce(false)
+  click('新翻譯')
+  expect(screen.getByText('抹茶')).toBeTruthy()
+  pick(1, '拍照')
+  expect(screen.queryByText('抹茶')).toBeNull()
+  click('開始翻譯')
+  await screen.findByText('抹茶')
+  click('新翻譯')
+  expect(screen.queryByText('抹茶')).toBeNull()
+  expect(URL.revokeObjectURL).toHaveBeenCalledTimes(5)
+})
+
+it('圖片數量與 HEIC 提示，模式錯誤經確認才重新送出，保留原價及過敏原來源', async () => {
+  await start()
+  pick(4)
+  expect(screen.getByRole('alert').textContent).toContain('最多 3 張')
+  fireEvent.change(screen.getByLabelText('從相簿選取'), { target: {
+    files: [new File(['photo'], 'test.heic', { type: 'image/heic' })],
+  } })
+  expect(screen.getByRole('alert').textContent).toContain('HEIC')
+  pick()
+  translate.mockResolvedValueOnce(reply(422, { error: '請切換', code: 'wrong_mode', suggested_mode: 'menu' }))
+    .mockResolvedValueOnce(reply(200, menu))
+  click('開始翻譯')
+  fireEvent.click(await screen.findByText('切換為菜單'))
+  expect(translate).toHaveBeenCalledTimes(1)
+  click('開始翻譯')
+  await screen.findByText('蕎麥麵')
+  expect(translate.mock.calls[1][0].body.get('mode')).toBe('menu')
+  expect(screen.getByText(/¥800/)).toBeTruthy()
+  expect(screen.getByText(/900–950/)).toBeTruthy()
+  expect(screen.getAllByText(/約 NT\$176（快取）/)).toHaveLength(1)
+  expect(screen.getByText('AI 推測過敏原').parentNode.textContent).toContain('蛋')
+  expect(screen.getByText('標示過敏原').parentNode.textContent).toContain('蕎麥')
+})
+
+it('翻譯中來回大廳與行程，不重複提交或遺失結果', async () => {
+  const pending = Promise.withResolvers()
+  translate.mockReturnValueOnce(pending.promise)
+  await start([{ id: 1, title: '京都', role: 'owner', start_date: '2026-01-01', end_date: '2026-01-02' }])
+  pick()
+  click('開始翻譯')
+  expect(screen.getByRole('button', { name: '翻譯中…' }).disabled).toBe(true)
+  click('返回旅遊大廳')
+  fireEvent.click(screen.getByText('京都'))
+  click('大廳')
+  opened()
+  expect(screen.getByText('翻譯中…')).toBeTruthy()
+  click('返回旅遊大廳')
+  pending.resolve(reply(200, success))
+  await screen.findByText('查看結果')
+  opened()
+  expect(screen.getByText('抹茶')).toBeTruthy()
+  expect(translate).toHaveBeenCalledTimes(1)
+})
+
+it.each([400, 413, 422, 429, 503, 504, 200, 0])('失敗 %i 可保留照片手動重試', async status => {
+  await start()
+  pick()
+  if (status) translate.mockResolvedValueOnce(reply(status, {}))
+  else translate.mockRejectedValueOnce(new TypeError())
+  click('開始翻譯')
+  await screen.findByRole('alert')
+  expect(screen.getByLabelText('放大照片 1')).toBeTruthy()
+  click('重試')
+  await screen.findByText('抹茶')
+  expect(translate).toHaveBeenCalledTimes(2)
+})
+
+it.each(['logout', 'login', 'invalid'])('工作階段 %s 撤銷網址且忽略延遲回應', async event => {
+  const pending = Promise.withResolvers()
+  translate.mockReturnValueOnce(pending.promise)
+  await start()
+  pick()
+  click('開始翻譯')
+  await waitFor(() => expect(translate).toHaveBeenCalledTimes(1))
+  await act(async () => {
+    if (event === 'invalid') {
+      refresh.mockResolvedValueOnce(reply(401, {}))
+      await authClient.refresh()
+    } else {
+      window.dispatchEvent(new StorageEvent('storage', { key: 'travel_auth_event', newValue: JSON.stringify({ type: event }) }))
+    }
+  })
+  expect(translate.mock.calls[0][0].signal.aborted).toBe(true)
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:1')
+  await act(async () => pending.resolve(reply(200, success)))
+  if (event === 'login') {
+    await screen.findByText('目前沒有旅程。')
+    opened()
+    expect(screen.queryByLabelText('放大照片 1')).toBeNull()
+  }
+  expect(screen.queryByText('抹茶')).toBeNull()
+})
+
+it('401 更新憑證後不自動重送，403 清除照片', async () => {
+  await start()
+  translate.mockResolvedValueOnce(reply(401, {})).mockResolvedValueOnce(reply(403, {}))
+  pick()
+  click('開始翻譯')
+  await screen.findByText(/登入狀態已更新/)
+  expect(translate).toHaveBeenCalledTimes(1)
+  click('重試')
+  await screen.findByText(/請重新登入/)
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:1')
+})
+
+it('同一工作階段更新憑證保留結果，切換工作階段立即清除', async () => {
+  const token = sid => reply(200, { access_token: 'test.' + btoa(JSON.stringify({ sid })) + '.test' })
+  refresh.mockResolvedValue(token('first'))
+  await start()
+  pick()
+  click('開始翻譯')
+  await screen.findByText('抹茶')
+  await act(async () => { await authClient.refresh() })
+  expect(screen.getByText('抹茶')).toBeTruthy()
+  refresh.mockResolvedValue(token('second'))
+  await act(async () => { await authClient.refresh() })
+  expect(screen.queryByText('抹茶')).toBeNull()
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:1')
+})
+
+it('保持比例，小圖不放大，超出預算時自動降低尺寸及品質', async () => {
+  encode.mockImplementationOnce(cb => cb({ size: 4 * 1024 ** 2 }))
+  const { signal } = new AbortController()
+  await compressPhoto('blob:1', signal)
+  expect(draw.mock.calls.map(args => args.slice(3))).toEqual([[2048, 1024], [1800, 900]])
+  expect(encode.mock.calls.map(args => args[2])).toEqual([0.88, 0.82])
+  vi.stubGlobal('Image', class extends Image { naturalWidth = 200; naturalHeight = 300 })
+  await compressPhoto('blob:2', signal)
+  expect(draw.mock.lastCall.slice(3)).toEqual([200, 300])
+})
