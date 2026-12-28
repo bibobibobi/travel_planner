@@ -6,6 +6,13 @@ from test_auth_sessions import login
 from app import User, db, emit_trip_update, socketio
 
 
+@pytest.fixture
+def test_database_uri(tmp_path):
+    # In-memory SQLite shares one connection across threads. A worker's teardown
+    # can roll back logout's transaction. Give each thread its own connection.
+    return f"sqlite:///{tmp_path / 'socket-race.db'}"
+
+
 def start_thread(fn):
     errors = []
     def run():

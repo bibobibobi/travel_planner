@@ -101,7 +101,23 @@ export const authClient = {
   },
 };
 
-export async function apiFetch(url, options = {}) {
+async function waitForRefresh(signal) {
+  if (!signal) return authClient.refresh();
+  signal.throwIfAborted();
+  // Only detach this caller. Other requests still need the shared refresh.
+  let onAbort;
+  const cancelled = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([authClient.refresh(), cancelled]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function apiFetch(url, { localErrors = false, ...options } = {}) {
   const send = () => {
     const headers = new Headers(options.headers || {});
     if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
@@ -110,12 +126,14 @@ export async function apiFetch(url, options = {}) {
   const used = accessToken;
   try {
     let response = await send();
+    if (localErrors && options.signal?.aborted) throw options.signal.reason;
     if (response.status === 401) {
-      if (used === accessToken) await authClient.refresh();
+      if (used === accessToken) await waitForRefresh(localErrors ? options.signal : undefined);
+      if (localErrors && options.method === 'POST') return response;
       if (accessToken && ['GET', 'HEAD'].includes((options.method || 'GET').toUpperCase())) response = await send();
       else if (accessToken) { notify('error', '登入已更新，請再次執行剛才的操作。'); throw new Error('write_retry_required'); }
     }
-    if (!response.ok) {
+    if (!response.ok && !localErrors) {
       if (response.status === 403 && !String(url).split('?')[0].endsWith('/api/trips')) window.dispatchEvent(new Event('travel-permission-check'));
       notify('error', response.status === 401 ? '登入已失效，請重新登入。' : response.status === 403 ? '您沒有執行此操作的權限。' : response.status === 503 ? '伺服器暫時無法使用，請稍後再試。' : '操作未完成，請稍後再試。');
       const error = new Error(`api_${response.status}`);
@@ -124,6 +142,7 @@ export async function apiFetch(url, options = {}) {
     }
     return response;
   } catch (error) {
+    if (localErrors) throw error;
     if (error instanceof TypeError || error.message === 'refresh_unavailable' || error.message === 'csrf_unavailable') notify('error', '網路或伺服器暫時無法使用，請稍後再試。');
     throw error;
   }

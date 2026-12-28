@@ -6,9 +6,11 @@ import { apiFetch, authClient } from './authClient'
 import { getDefaultTripDay, getTripDayForDate, getTripDays, toLocalDateInputValue } from './dateUtils'
 // 💡 新增引入 socket.io-client
 import { io } from 'socket.io-client'
-import { Bed, Bookmark, Bot, CalendarDays, Camera, Car, Check, ChevronDown, ChevronRight, ChevronUp, CircleHelp, Clock3, Eye, GripVertical, Image as ImageIcon, Link, MapPin, Plane, ReceiptText, ShoppingBag, ShoppingCart, Sparkles, StickyNote, UserMinus, Users, Utensils, Wallet, X } from 'lucide-react'
+import { Bed, Bookmark, Bot, CalendarDays, Camera, Car, Check, ChevronDown, ChevronRight, ChevronUp, CircleHelp, Clock3, Eye, GripVertical, Image as ImageIcon, Languages, Link, MapPin, Plane, ReceiptText, ShoppingBag, ShoppingCart, Sparkles, StickyNote, UserMinus, Users, Utensils, Wallet, X } from 'lucide-react'
 import { parseReceiptDescription, receiptTitle } from './receiptUtils'
 import './App.css'
+import TranslationPage from './TranslationPage'
+import useTranslation from './useTranslation'
 
 function LoadingSkeleton({ kind }) {
   const [visible, setVisible] = useState(false);
@@ -208,6 +210,9 @@ function App() {
   const [loadStatus, setLoadStatus] = useState({ items: 'loading', shopping: 'loading', expenses: 'loading' })
   const loadedRef = useRef({})
   const [currentTrip, setCurrentTrip] = useState(null)
+  const [translationOpen, setTranslationOpen] = useState(false)
+  const translation = useTranslation()
+  const clearTranslation = translation.clear
   const [editingLobbyTripId, setEditingLobbyTripId] = useState(null)
   const [lobbyEditForm, setLobbyEditForm] = useState({})
   const createNewTripForm = () => ({ title: '', start_date: toLocalDateInputValue(), end_date: toLocalDateInputValue() })
@@ -347,6 +352,8 @@ function App() {
   }, []);
   const invalidateSession = useCallback(() => {
     lifecycleRef.current.session++;
+    clearTranslation();
+    setTranslationOpen(false);
     invalidateTrip();
     setTrips([]);
     lobbyLoadedRef.current = false;
@@ -357,7 +364,7 @@ function App() {
     setNewTripForm(createNewTripForm());
     setEditingLobbyTripId(null);
     setLobbyEditForm({});
-  }, [invalidateTrip]);
+  }, [invalidateTrip, clearTranslation]);
   const [syncStatus, setSyncStatus] = useState('尚未連線');
   const [requestError, setRequestError] = useState('');
   const recordLoaded = useCallback((endpoint, data, setter) => {
@@ -924,6 +931,10 @@ function App() {
     return <>{requestError && <div role="alert">{requestError} <button type="button" onClick={() => setRequestError('')}>關閉</button></div>}<Auth onLoginSuccess={() => { invalidateSession(); setRequestError(''); setToken(authClient.getToken()); setIsLoggedIn(true); setAuthStatus('authenticated'); }} /></>;
   }
 
+  if (!currentTrip && translationOpen) {
+    return <TranslationPage session={translation} onBack={() => setTranslationOpen(false)} />;
+  }
+
   if (!currentTrip) {
     return (
       <div style={{ minHeight: '100vh', backgroundColor: '#f0f4f8', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px', fontFamily: '"Segoe UI", sans-serif' }}>
@@ -936,6 +947,11 @@ function App() {
             <button onClick={handleLogout} style={{ padding: '8px 16px', backgroundColor: '#f56565', color: 'white', borderRadius: '8px', border: 'none', cursor: 'pointer', fontWeight: 600, fontSize: '15px' }}>登出</button>
           </div>
 
+          <button className="translation-entry" onClick={() => setTranslationOpen(true)}>
+            <Languages aria-hidden="true" /> 旅行翻譯
+            <small>{translation.busy ? '翻譯中…' : translation.data ? '查看結果' : '商品・菜單'}</small>
+            <ChevronRight aria-hidden="true" />
+          </button>
           <div style={{ backgroundColor: '#f8fafc', padding: '20px', borderRadius: '12px', marginBottom: '30px', border: '1px solid #e2e8f0', boxSizing: 'border-box' }}>
             <h3 style={{ marginTop: 0, color: '#2b6cb0', fontWeight: 600 }}>建立新行程</h3>
             <form onSubmit={handleCreateTrip} style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
