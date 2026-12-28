@@ -141,6 +141,30 @@ it.each(['拒絕', '拋錯', '不支援'])('相容複製%s時清除上一次成�
   expect(document.querySelector('textarea')).toBeNull()
 })
 
+it.each(['logout', 'login', 'clear'])('延遲拒絕在 %s 後不得觸發相容複製', async event => {
+  const pending = Promise.withResolvers()
+  const fallback = vi.fn(() => true)
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: () => pending.promise } })
+  document.execCommand = fallback
+  await start()
+  pick()
+  click('開始翻譯')
+  await screen.findByText('抹茶')
+  click('複製譯文')
+  if (event === 'clear') click('新翻譯')
+  else {
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: 'travel_auth_event', newValue: JSON.stringify({ type: event }),
+      }))
+    })
+  }
+  expect(screen.queryByText('抹茶')).toBeNull()
+  await act(async () => pending.reject(new DOMException('Denied', 'NotAllowedError')))
+  expect(fallback).not.toHaveBeenCalled()
+  expect(document.querySelector('textarea')).toBeNull()
+})
+
 it('沒有旅程也可拍照、替換、移動、放大及刪除，主動開始才按順序送出', async () => {
   await start()
   expect(screen.getByLabelText('拍照').getAttribute('capture')).toBe('environment')

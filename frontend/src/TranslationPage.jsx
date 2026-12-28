@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ArrowLeft, ArrowUp, ArrowDown, Camera, Copy, ImagePlus, Languages, LoaderCircle,
   RefreshCw, ShoppingBag, Trash2, Utensils, X, ZoomIn, ZoomOut,
@@ -150,7 +150,7 @@ function copyWithSelection(text) {
   }
 }
 
-async function copyTranslation(text) {
+async function copyTranslation(text, signal) {
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text)
@@ -159,6 +159,8 @@ async function copyTranslation(text) {
   } catch {
     // A browser may expose the API but reject writes for this origin or permission.
   }
+  // A late rejection must not start a second write after the result was removed.
+  if (signal.aborted) return false
   try {
     return copyWithSelection(text)
   } catch {
@@ -169,13 +171,19 @@ async function copyTranslation(text) {
 function Results({ data }) {
   const [feedback, setFeedback] = useState('')
   const [copying, setCopying] = useState(false)
+  const pendingCopy = useRef(null)
+  useLayoutEffect(() => () => pendingCopy.current?.abort(), [])
   const { result, full_translation: lines } = data
   const warnings = data.type === 'product' ? [...data.warnings, ...result.warnings] : data.warnings
   async function copy() {
-    if (copying) return
+    if (pendingCopy.current) return
+    const controller = new AbortController()
+    pendingCopy.current = controller
     setFeedback('')
     setCopying(true)
-    const copied = await copyTranslation(lines.map(line => line.translation).join('\n'))
+    const copied = await copyTranslation(lines.map(line => line.translation).join('\n'), controller.signal)
+    if (controller.signal.aborted) return
+    pendingCopy.current = null
     setCopying(false)
     setFeedback(copied ? '已複製譯文' : '複製失敗，請檢查瀏覽器剪貼簿權限後重試。')
   }
