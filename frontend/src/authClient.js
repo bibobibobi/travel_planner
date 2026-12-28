@@ -101,6 +101,22 @@ export const authClient = {
   },
 };
 
+async function waitForRefresh(signal) {
+  if (!signal) return authClient.refresh();
+  signal.throwIfAborted();
+  // Only detach this caller. Other requests still need the shared refresh.
+  let onAbort;
+  const cancelled = new Promise((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([authClient.refresh(), cancelled]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 export async function apiFetch(url, { localErrors = false, ...options } = {}) {
   const send = () => {
     const headers = new Headers(options.headers || {});
@@ -112,7 +128,7 @@ export async function apiFetch(url, { localErrors = false, ...options } = {}) {
     let response = await send();
     if (localErrors && options.signal?.aborted) throw options.signal.reason;
     if (response.status === 401) {
-      if (used === accessToken) await authClient.refresh();
+      if (used === accessToken) await waitForRefresh(localErrors ? options.signal : undefined);
       if (localErrors && options.method === 'POST') return response;
       if (accessToken && ['GET', 'HEAD'].includes((options.method || 'GET').toUpperCase())) response = await send();
       else if (accessToken) { notify('error', '登入已更新，請再次執行剛才的操作。'); throw new Error('write_retry_required'); }

@@ -294,6 +294,36 @@ it.each(['logout', 'login', 'invalid'])('工作階段 %s 撤銷網址且忽略�
   expect(screen.queryByText('抹茶')).toBeNull()
 })
 
+it('401 後等待共用更新逾時，保留照片和手動重試，其他呼叫者仍可完成更新', async () => {
+  await start()
+  pick()
+  const pending = Promise.withResolvers()
+  refresh.mockReturnValueOnce(pending.promise)
+  translate.mockResolvedValueOnce(reply(401, {}))
+  vi.useFakeTimers()
+  try {
+    await act(async () => {
+      click('開始翻譯')
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(refresh).toHaveBeenCalledTimes(2)
+    const shared = authClient.refresh()
+    await act(async () => vi.advanceTimersByTimeAsync(60000))
+    expect(screen.getByRole('alert').textContent).toContain('逾時')
+    expect(screen.getByLabelText('放大照片 1')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '重試' }).disabled).toBe(false)
+    expect(translate).toHaveBeenCalledTimes(1)
+    await act(async () => pending.resolve(reply(200, { access_token: 'renewed' })))
+    expect(await shared).toBe('renewed')
+    expect(translate).toHaveBeenCalledTimes(1)
+    await act(async () => click('重試'))
+    expect(screen.getByText('抹茶')).toBeTruthy()
+  } finally {
+    await act(async () => pending.resolve(reply(200, { access_token: 'renewed' })))
+    vi.useRealTimers()
+  }
+})
+
 it('401 更新憑證後不自動重送，403 清除照片', async () => {
   await start()
   translate.mockResolvedValueOnce(reply(401, {})).mockResolvedValueOnce(reply(403, {}))
