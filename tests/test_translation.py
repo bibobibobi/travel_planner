@@ -461,6 +461,23 @@ def test_ambiguous_or_inconsistent_price(price):
     assert parsed.price_amount is None and parsed.price_text == price
 
 
+@pytest.mark.parametrize(("text", "amount", "expected"), [
+    ("€12,50", "12.50", "12.50"),
+    ("1.234,56 €", "1234.56", "1234.56"),
+    ("12,5 EUR", "12.5", "12.5"),
+    ("€1,234.56", "1234.56", "1234.56"),
+    ("€1,234,567", "1234567", "1234567"),
+    ("€1,200", "1200", None),
+    ("€1.200", "1.200", None),
+    ("€12,50", "1250", None),
+    ("€12,50–15,50", "12.50", None),
+    ("€12,50 USD", "12.50", None),
+])
+def test_euro_price_formats(text, amount, expected):
+    parsed = backend.MenuPrice(currency="EUR", price_text=text, price_amount=amount)
+    assert parsed.price_amount == expected and parsed.price_text == text
+
+
 @pytest.mark.parametrize("status", [200, 429])
 def test_sdk_sends_one_structured_request(client, auth, monkeypatch, status):
     # Exercise real SDK serialization and retry behavior with a local transport.

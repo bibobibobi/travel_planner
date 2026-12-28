@@ -773,15 +773,24 @@ class MenuPrice(TranslationFields):
             'JPY': '¥￥円', 'CNY': '¥￥元', 'USD': '$', 'TWD': '$元',
             'EUR': '€', 'KRW': '₩원', 'THB': '฿', 'VND': '₫',
         }
+        number = r'[0-9]{1,12}(?:,[0-9]{3}){0,3}(?:\.[0-9]+)?'
+        if self.currency == 'EUR':
+            number += r'|[0-9]{1,12}(?:\.[0-9]{3}){0,3},[0-9]{1,2}'
         match = re.fullmatch(
             r'\+?\s*([A-Za-z]{3}|[¥￥₩฿€$₫])?\s*'
-            r'([0-9]{1,12}(?:,[0-9]{3}){0,3}(?:\.[0-9]+)?)\s*([A-Za-z]{3}|[円元₩원฿€$₫])?',
+            rf'({number})\s*([A-Za-z]{{3}}|[円元₩원฿€$₫])?',
             self.price_text or '',
         )
         if (not self.currency or not match
                 or any(mark and mark.upper() != self.currency and mark not in markers.get(self.currency, '')
                        for mark in (match[1], match[3]))
-                or Decimal(match[2].replace(',', '')) != Decimal(self.price_amount)):
+                or (self.currency == 'EUR' and re.fullmatch(r'[0-9]{1,3}[.,][0-9]{3}', match[2]))):
+            self.price_amount = None
+            return self
+        raw = match[2]
+        if self.currency == 'EUR' and re.search(r',[0-9]{1,2}$', raw):
+            raw = raw.replace('.', '').replace(',', '.')
+        if Decimal(raw.replace(',', '')) != Decimal(self.price_amount):
             self.price_amount = None
         return self
 
