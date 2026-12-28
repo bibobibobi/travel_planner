@@ -61,7 +61,8 @@ export function validTranslation(data, mode, count) {
     return fields(result, [...names, 'summary', 'category', 'uses', 'storage', 'size_spec']) &&
       ['ingredients', 'nutrition', 'allergens', 'directions', 'warnings', 'ai_notes'].every(key => strings(result[key]))
   }
-  return Array.isArray(result.sections) && result.sections.length > 0 &&
+  // A partially readable menu may consist solely of headings or notes.
+  return Array.isArray(result.sections) && (result.sections.length > 0 || data.status === 'partial') &&
     result.sections.every(section => section && fields(section, names) && Array.isArray(section.items) &&
       section.items.length > 0 && section.items.every(item => price(item) && fields(item, ['description']) &&
         Array.isArray(item.options) && item.options.every(price) &&

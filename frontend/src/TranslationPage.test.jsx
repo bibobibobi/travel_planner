@@ -235,6 +235,34 @@ it('圖片數量與 HEIC 提示，模式錯誤經確認才重新送出，保留�
   expect(screen.getByText('標示過敏原').parentNode.textContent).toContain('蕎麥')
 })
 
+it.each(['菜色及標示', '只有附註'])('菜單%s的文字對照和複製沿用同一份譯文', async type => {
+  await start()
+  click('菜單')
+  pick()
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  const hasDish = type === '菜色及標示'
+  const lines = hasDish
+    ? [['麺', '麵類'], ['そば', '蕎麥麵'], ['そば粉', '標示食材：蕎麥粉'], ['卵', '標示過敏原：蛋'], ['冷のみ', '備註：只供冷食']]
+    : [['税別', '未稅']]
+  const item = { ...menu.result.sections[0].items[0], declared_ingredients: ['蕎麥粉'],
+    declared_allergens: ['蛋'], notes: ['只供冷食'], possible_allergens: [], options: [] }
+  const sections = hasDish ? [{ original_name: '麺', translated_name: '麵類', items: [item] }] : []
+  translate.mockResolvedValueOnce(reply(200, {
+    ...menu, status: 'partial', warnings: ['部分內容無法確認'], result: { sections },
+    full_translation: lines.map(([original, translation]) => ({ original, translation, image_index: 0 })),
+  }))
+  click('開始翻譯')
+  await screen.findByText('部分辨識成功')
+  expect(screen.queryByText('菜名不清')).toBeNull()
+  expect(document.querySelectorAll('.tr-dish')).toHaveLength(hasDish ? 1 : 0)
+  click('複製譯文')
+  await screen.findByText('已複製譯文')
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(lines.map(([, translation]) => translation).join('\n'))
+  fireEvent.click(screen.getByText('完整原文與譯文'))
+  expect(Array.from(document.querySelectorAll('.tr-line p'), p => p.textContent)).toEqual(lines.flat())
+})
+
 it('翻譯中來回大廳與行程，不重複提交或遺失結果', async () => {
   const pending = Promise.withResolvers()
   translate.mockReturnValueOnce(pending.promise)

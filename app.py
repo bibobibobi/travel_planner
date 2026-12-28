@@ -795,9 +795,14 @@ class MenuPrice(TranslationFields):
         return self
 
 
+def optional_menu_text(value):
+    return None if isinstance(value, str) and not value.strip() else value
+
+
 class MenuOption(MenuPrice):
     original_name: str
     translated_name: str | None = None
+    _normalize_name = field_validator('translated_name', mode='before')(optional_menu_text)
 
 
 class MenuItem(MenuPrice):
@@ -809,6 +814,39 @@ class MenuItem(MenuPrice):
     declared_ingredients: list[str]
     declared_allergens: list[str]
     notes: list[str]
+    original_declared_ingredients: list[str] = Field(
+        default_factory=list, exclude=True, description='菜單明示食材的原文，依原順序保留。'
+    )
+    original_declared_allergens: list[str] = Field(
+        default_factory=list, exclude=True, description='菜單明示過敏原的原文，依原順序保留。'
+    )
+    original_notes: list[str] = Field(
+        default_factory=list, exclude=True, description='此道菜備註的原文，依原順序保留。'
+    )
+
+    _normalize_text = field_validator(
+        'original_name', 'translated_name', 'description', 'original_description',
+        'price_text', 'price_amount', 'currency', mode='before',
+    )(optional_menu_text)
+
+    @field_validator('declared_ingredients', 'declared_allergens', 'notes',
+                     'original_declared_ingredients', 'original_declared_allergens', 'original_notes', mode='before')
+    @classmethod
+    def remove_blank_details(cls, value):
+        if isinstance(value, list):
+            return [text for text in value if optional_menu_text(text) is not None]
+        return value
+
+    def details(self):
+        return (
+            ('標示食材', self.original_declared_ingredients, self.declared_ingredients),
+            ('標示過敏原', self.original_declared_allergens, self.declared_allergens),
+            ('備註', self.original_notes, self.notes),
+        )
+
+    def has_content(self):
+        return bool(self.original_name or self.price_text or self.original_description or self.options
+                    or any(original or translated for _, original, translated in self.details()))
 
 
 class MenuNote(TranslationLine):
@@ -823,6 +861,7 @@ class MenuSection(TranslationFields):
     translated_name: str | None
     items: list[MenuItem]
     other_text: list[MenuNote]
+    _normalize_names = field_validator('original_name', 'translated_name', mode='before')(optional_menu_text)
 
     def notes_by_position(self):
         positions = [[] for _ in range(len(self.items) + 1)]
@@ -871,12 +910,14 @@ class MenuOutput(TranslationFields):
         lines = []
         if self.result is not None:
             for section in self.result.sections:
-                if not section.items and not section.original_name and not section.other_text:
-                    self.status = 'partial'
-                    continue
                 if not section.items:
-                    raise ValueError('menu section lacks dishes')
+                    self.status = 'partial'
                 if section.original_name:
+                    if not section.translated_name:
+                        self.status = 'partial'
+                        warning = '部分分類名稱無法翻譯，已保留原文。'
+                        if warning not in self.warnings:
+                            self.warnings.append(warning)
                     lines.append(TranslationLine(
                         image_index=section.image_index, original=section.original_name,
                         translation=section.translated_name or section.original_name,
@@ -885,7 +926,13 @@ class MenuOutput(TranslationFields):
                     section.translated_name = None
                 notes = section.notes_by_position()
                 lines.extend(notes[0])
+                visible_items = []
                 for index, item in enumerate(section.items, start=1):
+                    if not item.has_content():
+                        self.status = 'partial'
+                        lines.extend(notes[index])
+                        continue
+                    visible_items.append(item)
                     if self.source_language == 'ja':
                         section.check_names(item)
                     if not item.original_name:
@@ -899,10 +946,9 @@ class MenuOutput(TranslationFields):
                     for entry in [item, *item.options]:
                         if not entry.translated_name:
                             self.status = 'partial'
-                        if not any((entry.original_name, entry.price_text, item.declared_ingredients,
-                                    item.declared_allergens, item.notes)):
+                        if not entry.original_name and not entry.price_text:
                             continue
-                        name = entry.original_name or '…'
+                        name = entry.original_name or ''
                         label = entry.translated_name or name
                         price = entry.price_text or ''
                         lines.append(TranslationLine(
@@ -915,7 +961,18 @@ class MenuOutput(TranslationFields):
                             image_index=section.image_index, original=item.original_description,
                             translation=item.description or item.original_description,
                         ))
+                    for title, original, translated in item.details():
+                        if not original and not translated:
+                            continue
+                        if len(original) != len(translated):
+                            self.status = 'partial'
+                        lines.append(TranslationLine(
+                            image_index=section.image_index,
+                            original='、'.join(original) or '（原文未辨識）',
+                            translation=f'{title}：' + ('、'.join(translated) or '、'.join(original) + '（譯文未辨識）'),
+                        ))
                     lines.extend(notes[index])
+                section.items = visible_items
         return TranslationOutput(
             status=self.status, source_language=self.source_language, warnings=self.warnings,
             full_translation=lines,
