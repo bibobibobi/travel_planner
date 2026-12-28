@@ -75,7 +75,7 @@ def menu_output(sections):
     return json.dumps({
         "status": "complete", "source_language": "ja", "warnings": [],
         "result": {"sections": [
-            dict(section, image_index=section.get("image_index", 0), other_text=[],
+            dict(section, image_index=section.get("image_index", 0), other_text=section.get("other_text", []),
                  items=[dict({k: v for k, v in item.items() if not k.startswith("possible_")},
                              original_description=item.get("original_description"))
                         for item in section["items"]])
@@ -372,6 +372,37 @@ def test_empty_menu_is_unreadable(client, auth, gemini, empty):
     gemini.return_value.models.generate_content.return_value.text = menu_output([] if empty == "sections" else [section])
     response = post(client, auth, mode="menu")
     assert response.status_code == 422 and response.json["code"] == "unreadable"
+
+
+def test_menu_preserves_note_positions(client, auth, gemini):
+    items = [dict(DISH, currency=None), dict(DISH, currency=None, original_name="うどん",
+                                            translated_name="烏龍麵")]
+    notes = [
+        dict(LINE, original="税別", translation="未稅", after_item=0),
+        dict(LINE, original="冷", translation="冷食", after_item=1),
+        dict(LINE, original="限定", translation="限定", after_item=1),
+        dict(LINE, original="以上", translation="以上", after_item=2),
+    ]
+    section = {"original_name": "麺", "translated_name": "麵類", "items": items, "other_text": notes}
+    generate = gemini.return_value.models.generate_content
+    generate.return_value.text = menu_output([section])
+    response = post(client, auth, mode="menu")
+    assert response.status_code == 200
+    schema = generate.call_args.kwargs["config"].response_json_schema
+    assert "after_item" in schema["$defs"]["MenuNote"]["required"]
+    lines = response.json["full_translation"]
+    assert [line["original"] for line in lines] == ["麺", "税別", "そば ¥1,200", "冷", "限定", "うどん ¥1,200", "以上"]
+    assert [line["translation"] for line in lines] == ["麵類", "未稅", "蕎麥麵 ¥1,200", "冷食", "限定", "烏龍麵 ¥1,200", "以上"]
+    assert all("after_item" not in line for line in lines)
+
+
+@pytest.mark.parametrize(("index", "page"), [(-1, 0), (2, 0), (0, 1)])
+def test_menu_rejects_invalid_note_positions(client, auth, gemini, index, page):
+    note = dict(LINE, after_item=index, image_index=page)
+    section = {"original_name": None, "translated_name": None, "items": [DISH], "other_text": [note]}
+    gemini.return_value.models.generate_content.return_value.text = menu_output([section])
+    response = post(client, auth, mode="menu")
+    assert response.status_code == 422 and response.json["code"] == "invalid_result"
 
 
 @pytest.mark.parametrize("pages", [[1], [1, 0]])

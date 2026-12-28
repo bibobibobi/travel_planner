@@ -811,12 +811,28 @@ class MenuItem(MenuPrice):
     notes: list[str]
 
 
+class MenuNote(TranslationLine):
+    after_item: int = Field(
+        ge=0, description='在本分類中此段文字之前的菜色數量。首道菜前為 0，兩道菜之間為 1、2 等，末道菜後為菜色總數。'
+    )
+
+
 class MenuSection(TranslationFields):
     image_index: int = Field(ge=0)
     original_name: str | None
     translated_name: str | None
     items: list[MenuItem]
-    other_text: list[TranslationLine]
+    other_text: list[MenuNote]
+
+    def notes_by_position(self):
+        positions = [[] for _ in range(len(self.items) + 1)]
+        for note in self.other_text:
+            if note.image_index != self.image_index or note.after_item > len(self.items):
+                raise ValueError('inconsistent menu note position')
+            positions[note.after_item].append(TranslationLine(
+                image_index=note.image_index, original=note.original, translation=note.translation,
+            ))
+        return positions
 
     def check_names(self, item):
         # Only disambiguate an exact transcription in an explicit category.
@@ -867,7 +883,9 @@ class MenuOutput(TranslationFields):
                     ))
                 else:
                     section.translated_name = None
-                for item in section.items:
+                notes = section.notes_by_position()
+                lines.extend(notes[0])
+                for index, item in enumerate(section.items, start=1):
                     if self.source_language == 'ja':
                         section.check_names(item)
                     if not item.original_name:
@@ -881,9 +899,9 @@ class MenuOutput(TranslationFields):
                     for entry in [item, *item.options]:
                         if not entry.translated_name:
                             self.status = 'partial'
-                        if not entry.original_name and not entry.price_text:
-                            if not (item.declared_ingredients or item.declared_allergens or item.notes):
-                                continue
+                        if not any((entry.original_name, entry.price_text, item.declared_ingredients,
+                                    item.declared_allergens, item.notes)):
+                            continue
                         name = entry.original_name or '…'
                         label = entry.translated_name or name
                         price = entry.price_text or ''
@@ -897,9 +915,7 @@ class MenuOutput(TranslationFields):
                             image_index=section.image_index, original=item.original_description,
                             translation=item.description or item.original_description,
                         ))
-                if any(line.image_index != section.image_index for line in section.other_text):
-                    raise ValueError('inconsistent menu page')
-                lines.extend(section.other_text)
+                    lines.extend(notes[index])
         return TranslationOutput(
             status=self.status, source_language=self.source_language, warnings=self.warnings,
             full_translation=lines,
