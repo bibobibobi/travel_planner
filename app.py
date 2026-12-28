@@ -788,7 +788,7 @@ class MenuPrice(TranslationFields):
 
 class MenuOption(MenuPrice):
     original_name: str
-    translated_name: str
+    translated_name: str | None = None
 
 
 class MenuItem(MenuPrice):
@@ -806,7 +806,7 @@ class MenuSection(TranslationFields):
     image_index: int = Field(ge=0)
     original_name: str | None
     translated_name: str | None
-    items: list[MenuItem] = Field(min_length=1)
+    items: list[MenuItem]
     other_text: list[TranslationLine]
 
     def check_names(self, item):
@@ -821,7 +821,7 @@ class MenuSection(TranslationFields):
 
 
 class MenuInfo(TranslationFields):
-    sections: list[MenuSection] = Field(min_length=1)
+    sections: list[MenuSection]
 
 
 class TranslationOutput(TranslationFields):
@@ -846,6 +846,11 @@ class MenuOutput(TranslationFields):
         lines = []
         if self.result is not None:
             for section in self.result.sections:
+                if not section.items and not section.original_name and not section.other_text:
+                    self.status = 'partial'
+                    continue
+                if not section.items:
+                    raise ValueError('menu section lacks dishes')
                 if section.original_name:
                     lines.append(TranslationLine(
                         image_index=section.image_index, original=section.original_name,
@@ -862,9 +867,14 @@ class MenuOutput(TranslationFields):
                         if item.description:
                             self.status = 'partial'
                         item.description = None
-                    if not item.translated_name or (item.original_description and not item.description):
+                    if item.original_description and not item.description:
                         self.status = 'partial'
                     for entry in [item, *item.options]:
+                        if not entry.translated_name:
+                            self.status = 'partial'
+                        if not entry.original_name and not entry.price_text:
+                            if not (item.declared_ingredients or item.declared_allergens or item.notes):
+                                continue
                         name = entry.original_name or '…'
                         label = entry.translated_name or name
                         price = entry.price_text or ''
@@ -1003,6 +1013,7 @@ def translation_result(output, mode, count):
         rates = menu_rates(output.result)
         payload = response_data.model_dump()
         payload['result'] = output.result.model_dump()
+        payload['result']['sections'] = [section for section in payload['result']['sections'] if section['items']]
         for section in payload['result']['sections']:
             section.pop('other_text')
             section.pop('image_index')

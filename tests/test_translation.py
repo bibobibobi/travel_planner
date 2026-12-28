@@ -348,6 +348,32 @@ def test_menu_unconfirmed_name_and_price_are_not_invented(client, auth, gemini):
     assert all(dish[k] is None for k in ("translated_name", "price_text", "price_amount", "currency"))
 
 
+@pytest.mark.parametrize("missing", ["null", "absent"])
+def test_missing_option_translation_preserves_menu(client, auth, gemini, missing):
+    option = {"original_name": "大", "currency": "TWD", "price_text": "50元", "price_amount": "50"}
+    if missing == "null":
+        option["translated_name"] = None
+    item = dict(DISH, currency=None, options=[option])
+    section = {"original_name": None, "translated_name": None, "items": [item]}
+    gemini.return_value.models.generate_content.return_value.text = menu_output([section])
+    response = post(client, auth, mode="menu")
+    assert response.status_code == 200
+    data = response.json
+    assert data["status"] == "partial" and data["warnings"]
+    assert data["result"]["sections"][0]["items"][0]["options"] == [dict(option, translated_name=None)]
+    assert data["full_translation"][-1] == {"image_index": 0, "original": "大 50元", "translation": "大 50元"}
+
+
+@pytest.mark.parametrize("empty", ["item", "items", "sections"])
+def test_empty_menu_is_unreadable(client, auth, gemini, empty):
+    item = dict(DISH, original_name=None, translated_name=None, price_text=None, price_amount=None,
+                currency=None, declared_ingredients=[])
+    section = {"original_name": None, "translated_name": None, "items": [item] if empty == "item" else []}
+    gemini.return_value.models.generate_content.return_value.text = menu_output([] if empty == "sections" else [section])
+    response = post(client, auth, mode="menu")
+    assert response.status_code == 422 and response.json["code"] == "unreadable"
+
+
 @pytest.mark.parametrize("pages", [[1], [1, 0]])
 def test_menu_rejects_invalid_page_order(client, auth, gemini, pages):
     sections = [{"original_name": None, "translated_name": None, "image_index": page, "items": [DISH]}
