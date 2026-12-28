@@ -181,7 +181,10 @@ function Results({ data }) {
     pendingCopy.current = controller
     setFeedback('')
     setCopying(true)
-    const copied = await copyTranslation(lines.map(line => line.translation).join('\n'), controller.signal)
+    const text = lines.map(({ original, translation }) =>
+      data.type === 'menu' && original !== translation ? original + '\n' + translation : translation
+    ).join('\n')
+    const copied = await copyTranslation(text, controller.signal)
     if (controller.signal.aborted) return
     pendingCopy.current = null
     setCopying(false)

@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import App from './App'
 import TranslationPage from './TranslationPage'
 import { authClient } from './authClient'
-import { compressPhoto } from './translationUtils'
+import { compressPhoto, validTranslation } from './translationUtils'
 
 vi.mock('socket.io-client', () => ({
   io: () => ({ on() {}, off() {}, disconnect() {}, connect() {}, io: { on() {}, off() {} } }),
@@ -97,7 +97,7 @@ it('等 Clipboard API 確認寫入才顯示成功，完整保留換行和照片�
   const fallback = vi.fn()
   const button = showCopyButton({ writeText }, fallback)
   fireEvent.click(button)
-  expect(writeText).toHaveBeenCalledExactlyOnceWith('蕎麥麵 ¥800\n大份\n含稅')
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('そば\n蕎麥麵 ¥800\n大\n大份\n含稅')
   expect(screen.queryByText('已複製譯文')).toBeNull()
   await act(async () => resolveWrite())
   expect(screen.getByText('已複製譯文')).toBeTruthy()
@@ -112,7 +112,7 @@ it.each(['不可用', '拒絕權限', '同步拋錯'])('Clipboard API %s 時一�
   const fallback = vi.fn(() => {
     const field = document.activeElement
     expect(field.readOnly).toBe(true)
-    expect(field.value).toBe('蕎麥麵 ¥800\n大份\n含稅')
+    expect(field.value).toBe('そば\n蕎麥麵 ¥800\n大\n大份\n含稅')
     expect([field.selectionStart, field.selectionEnd]).toEqual([0, field.value.length])
     return true
   })
@@ -243,7 +243,7 @@ it.each(['菜色及標示', '只有附註'])('菜單%s的文字對照和複製�
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
   const hasDish = type === '菜色及標示'
   const lines = hasDish
-    ? [['麺', '麵類'], ['そば', '蕎麥麵'], ['そば粉', '標示食材：蕎麥粉'], ['卵', '標示過敏原：蛋'], ['冷のみ', '備註：只供冷食']]
+    ? [['麺', '麵類'], ['そば ¥800', '蕎麥麵 ¥800'], ['そば粉', '標示食材：蕎麥粉'], ['卵', '標示過敏原：蛋'], ['冷のみ', '備註：只供冷食']]
     : [['税別', '未稅']]
   const item = { ...menu.result.sections[0].items[0], declared_ingredients: ['蕎麥粉'],
     declared_allergens: ['蛋'], notes: ['只供冷食'], possible_allergens: [], options: [] }
@@ -258,9 +258,15 @@ it.each(['菜色及標示', '只有附註'])('菜單%s的文字對照和複製�
   expect(document.querySelectorAll('.tr-dish')).toHaveLength(hasDish ? 1 : 0)
   click('複製譯文')
   await screen.findByText('已複製譯文')
-  expect(writeText).toHaveBeenCalledExactlyOnceWith(lines.map(([, translation]) => translation).join('\n'))
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(lines.flat().join('\n'))
   fireEvent.click(screen.getByText('完整原文與譯文'))
   expect(Array.from(document.querySelectorAll('.tr-line p'), p => p.textContent)).toEqual(lines.flat())
+})
+
+it('空白對照不能當成只有附註的部分成功菜單', () => {
+  const data = { ...menu, status: 'partial', result: { sections: [] },
+    full_translation: [{ original: ' ', translation: '', image_index: 0 }] }
+  expect(validTranslation(data, 'menu', 1)).toBe(false)
 })
 
 it('翻譯中來回大廳與行程，不重複提交或遺失結果', async () => {

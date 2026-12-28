@@ -13,6 +13,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from itertools import zip_longest
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -800,9 +801,9 @@ def optional_menu_text(value):
 
 
 class MenuOption(MenuPrice):
-    original_name: str
+    original_name: str | None = None
     translated_name: str | None = None
-    _normalize_name = field_validator('translated_name', mode='before')(optional_menu_text)
+    _normalize_name = field_validator('original_name', 'translated_name', mode='before')(optional_menu_text)
 
 
 class MenuItem(MenuPrice):
@@ -811,16 +812,16 @@ class MenuItem(MenuPrice):
     translated_name: str | None
     description: str | None
     options: list[MenuOption]
-    declared_ingredients: list[str]
-    declared_allergens: list[str]
-    notes: list[str]
-    original_declared_ingredients: list[str] = Field(
+    declared_ingredients: list[str | None]
+    declared_allergens: list[str | None]
+    notes: list[str | None]
+    original_declared_ingredients: list[str | None] = Field(
         default_factory=list, exclude=True, description='菜單明示食材的原文，依原順序保留。'
     )
-    original_declared_allergens: list[str] = Field(
+    original_declared_allergens: list[str | None] = Field(
         default_factory=list, exclude=True, description='菜單明示過敏原的原文，依原順序保留。'
     )
-    original_notes: list[str] = Field(
+    original_notes: list[str | None] = Field(
         default_factory=list, exclude=True, description='此道菜備註的原文，依原順序保留。'
     )
 
@@ -832,9 +833,9 @@ class MenuItem(MenuPrice):
     @field_validator('declared_ingredients', 'declared_allergens', 'notes',
                      'original_declared_ingredients', 'original_declared_allergens', 'original_notes', mode='before')
     @classmethod
-    def remove_blank_details(cls, value):
+    def preserve_detail_positions(cls, value):
         if isinstance(value, list):
-            return [text for text in value if optional_menu_text(text) is not None]
+            return [optional_menu_text(text) for text in value]
         return value
 
     def details(self):
@@ -845,11 +846,16 @@ class MenuItem(MenuPrice):
         )
 
     def has_content(self):
-        return bool(self.original_name or self.price_text or self.original_description or self.options
-                    or any(original or translated for _, original, translated in self.details()))
+        return bool(self.original_name or self.translated_name or self.price_text
+                    or self.original_description or self.description or self.options
+                    or any(any(original) or any(translated) for _, original, translated in self.details()))
 
 
-class MenuNote(TranslationLine):
+class MenuNote(TranslationFields):
+    image_index: int = Field(ge=0)
+    original: str | None = None
+    translation: str | None = None
+    _normalize_text = field_validator('original', 'translation', mode='before')(optional_menu_text)
     after_item: int = Field(
         ge=0, description='在本分類中此段文字之前的菜色數量。首道菜前為 0，兩道菜之間為 1、2 等，末道菜後為菜色總數。'
     )
@@ -858,7 +864,7 @@ class MenuNote(TranslationLine):
 class MenuSection(TranslationFields):
     image_index: int = Field(ge=0)
     original_name: str | None
-    translated_name: str | None
+    translated_name: str | None = None
     items: list[MenuItem]
     other_text: list[MenuNote]
     _normalize_names = field_validator('original_name', 'translated_name', mode='before')(optional_menu_text)
@@ -868,8 +874,11 @@ class MenuSection(TranslationFields):
         for note in self.other_text:
             if note.image_index != self.image_index or note.after_item > len(self.items):
                 raise ValueError('inconsistent menu note position')
+            if not note.original and not note.translation:
+                continue
             positions[note.after_item].append(TranslationLine(
-                image_index=note.image_index, original=note.original, translation=note.translation,
+                image_index=note.image_index, original=note.original or '（原文未辨識）',
+                translation=note.translation or f'{note.original}（譯文未辨識）',
             ))
         return positions
 
@@ -910,7 +919,7 @@ class MenuOutput(TranslationFields):
         lines = []
         if self.result is not None:
             for section in self.result.sections:
-                if not section.items:
+                if not section.items or any(not note.original or not note.translation for note in section.other_text):
                     self.status = 'partial'
                 if section.original_name:
                     if not section.translated_name:
@@ -928,24 +937,24 @@ class MenuOutput(TranslationFields):
                 lines.extend(notes[0])
                 visible_items = []
                 for index, item in enumerate(section.items, start=1):
+                    item.options = [option for option in item.options
+                                    if option.original_name or option.translated_name or option.price_text]
                     if not item.has_content():
                         self.status = 'partial'
                         lines.extend(notes[index])
                         continue
-                    visible_items.append(item)
                     if self.source_language == 'ja':
                         section.check_names(item)
-                    if not item.original_name:
-                        item.translated_name = None
-                    if not item.original_description:
-                        if item.description:
-                            self.status = 'partial'
-                        item.description = None
-                    if item.original_description and not item.description:
-                        self.status = 'partial'
                     for entry in [item, *item.options]:
-                        if not entry.translated_name:
+                        if not entry.original_name or not entry.translated_name:
                             self.status = 'partial'
+                        if not entry.original_name and entry.translated_name:
+                            title = '菜名' if entry is item else '選項'
+                            lines.append(TranslationLine(
+                                image_index=section.image_index, original='（原文未辨識）',
+                                translation=f'AI 未核實{title}：{entry.translated_name}',
+                            ))
+                            entry.translated_name = None
                         if not entry.original_name and not entry.price_text:
                             continue
                         name = entry.original_name or ''
@@ -957,20 +966,38 @@ class MenuOutput(TranslationFields):
                             translation=' '.join(filter(None, (label, price))),
                         ))
                     if item.original_description:
+                        if not item.description:
+                            self.status = 'partial'
                         lines.append(TranslationLine(
                             image_index=section.image_index, original=item.original_description,
                             translation=item.description or item.original_description,
                         ))
+                    elif item.description:
+                        self.status = 'partial'
+                        lines.append(TranslationLine(
+                            image_index=section.image_index, original='（原文未辨識）',
+                            translation=f'AI 未核實說明：{item.description}',
+                        ))
+                        item.description = None
                     for title, original, translated in item.details():
                         if not original and not translated:
                             continue
-                        if len(original) != len(translated):
-                            self.status = 'partial'
-                        lines.append(TranslationLine(
-                            image_index=section.image_index,
-                            original='、'.join(original) or '（原文未辨識）',
-                            translation=f'{title}：' + ('、'.join(translated) or '、'.join(original) + '（譯文未辨識）'),
-                        ))
+                        if len(original) == len(translated) and all(original) and all(translated):
+                            lines.append(TranslationLine(
+                                image_index=section.image_index, original='、'.join(original),
+                                translation=f'{title}：' + '、'.join(translated),
+                            ))
+                            continue
+                        self.status = 'partial'
+                        for source, target in zip_longest(original, translated):
+                            if source or target:
+                                lines.append(TranslationLine(
+                                    image_index=section.image_index, original=source or '（原文未辨識）',
+                                    translation=f'{title}：' + (target or f'{source}（譯文未辨識）'),
+                                ))
+                    item.options = [option for option in item.options if option.original_name or option.price_text]
+                    if item.has_content():
+                        visible_items.append(item)
                     lines.extend(notes[index])
                 section.items = visible_items
         return TranslationOutput(
@@ -1101,6 +1128,8 @@ def translation_result(output, mode, count):
             section.pop('image_index')
             for item in section['items']:
                 item.pop('original_description')
+                for key in ('declared_ingredients', 'declared_allergens', 'notes'):
+                    item[key] = [text for text in item[key] if text]
                 item.update(possible_ingredients=[], possible_allergens=[])
     response = jsonify(
         id=str(uuid.uuid4()), schema_version=1,

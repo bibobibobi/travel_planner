@@ -55,7 +55,8 @@ export function validTranslation(data, mode, count) {
       data.type !== mode || !['complete', 'partial'].includes(data.status) || !strings(data.warnings) ||
       !Array.isArray(data.full_translation) || !data.full_translation.length ||
       !data.full_translation.every(line => Number.isInteger(line?.image_index) && line.image_index >= 0 &&
-        line.image_index < count && text(line.original) && text(line.translation))) return false
+        line.image_index < count && text(line.original) && line.original.trim() &&
+        text(line.translation) && line.translation.trim())) return false
   const result = data.result
   if (mode === 'product') {
     return fields(result, [...names, 'summary', 'category', 'uses', 'storage', 'size_spec']) &&
