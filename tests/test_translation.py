@@ -250,7 +250,12 @@ def test_menu_prices_and_order(client, auth, gemini, monkeypatch, source):
     for section in sections:
         for item in section["items"]:
             item.update(possible_ingredients=[], possible_allergens=[])
-    gemini.return_value.models.generate_content.return_value.text = menu_output(sections)
+    # Supply original evidence for the ingredient asserted by the public fixture.
+    model_sections = [
+        dict(section, items=[dict(item, original_declared_ingredients=["そば粉"]) for item in section["items"]])
+        for section in sections
+    ]
+    gemini.return_value.models.generate_content.return_value.text = menu_output(model_sections)
 
     def rate(code):
         if code == "EUR":
@@ -363,7 +368,7 @@ def test_missing_option_translation_preserves_menu(client, auth, gemini, missing
     assert data["status"] == "partial" and data["warnings"]
     assert data["result"]["sections"][0]["items"][0]["options"] == [dict(option, translated_name=None)]
     assert data["full_translation"][-2] == {"image_index": 0, "original": "大 50元", "translation": "大 50元"}
-    assert data["full_translation"][-1]["translation"] == "標示食材：蕎麥"
+    assert data["full_translation"][-1]["translation"] == "AI 未核實食材：蕎麥"
 
 
 @pytest.mark.parametrize("empty", ["item", "items", "sections"])
@@ -477,7 +482,7 @@ def test_menu_missing_source_and_heading_are_explicit(client, auth, gemini, head
     assert data["result"]["sections"][0]["original_name"] == "麺"
     assert data["full_translation"][0]["original"] == "麺"
     assert any(line["original"] == "卵" and "卵" in line["translation"] for line in data["full_translation"])
-    assert any(line["translation"] == "備註：僅限午餐" and "原文" in line["original"]
+    assert any(line["translation"] == "AI 未核實備註：僅限午餐" and "原文" in line["original"]
                for line in data["full_translation"])
 
 
@@ -496,12 +501,13 @@ def test_menu_multiphoto_keeps_notes_and_source_only_details(client, auth, gemin
         (0, "お茶"), (1, "冷のみ"),
     ]
     assert "冷のみ" in data["full_translation"][1]["translation"]
+    assert data["result"]["sections"][0]["items"][0]["notes"] == ["冷のみ（譯文未辨識）"]
     assert data["result"]["sections"][0]["items"][0]["declared_ingredients"] == []
 
 
 @pytest.mark.parametrize(("source", "translated", "expected"), [
-    (["卵", " "], [" ", "乳"], ["標示過敏原：卵（譯文未辨識）", "標示過敏原：乳"]),
-    (["卵", "乳"], ["蛋"], ["標示過敏原：蛋", "標示過敏原：乳（譯文未辨識）"]),
+    (["卵", " "], [" ", "乳"], ["標示過敏原：卵（譯文未辨識）", "AI 未核實過敏原：乳"]),
+    (["卵", "乳"], ["乳"], ["標示過敏原：卵、乳（譯文未辨識）", "AI 未核實過敏原：乳"]),
 ])
 def test_menu_missing_detail_positions_do_not_shift(client, auth, gemini, source, translated, expected):
     dish = dict(DISH, currency=None, declared_ingredients=[], original_declared_allergens=source,
@@ -512,9 +518,11 @@ def test_menu_missing_detail_positions_do_not_shift(client, auth, gemini, source
     assert data["status"] == "partial" and data["warnings"]
     lines = data["full_translation"][1:]
     assert [line["translation"] for line in lines] == expected
-    assert lines[0]["original"] == "卵"
-    assert lines[1]["original"] == ("乳" if source[1].strip() else "（原文未辨識）")
-    assert data["result"]["sections"][0]["items"][0]["declared_allergens"] == [v for v in translated if v.strip()]
+    assert lines[0]["original"] == "、".join(v for v in source if v.strip())
+    assert lines[1]["original"] == "（原文未辨識）"
+    item = data["result"]["sections"][0]["items"][0]
+    assert item["declared_allergens"] == [f"{v}（譯文未辨識）" for v in source if v.strip()]
+    assert item["possible_allergens"] == ["乳"]
 
 
 @pytest.mark.parametrize("missing", [None, " "])
@@ -529,6 +537,20 @@ def test_menu_preserves_untranslated_note_and_skips_blank_note(client, auth, gem
     assert response.json["status"] == "partial"
     assert [line["original"] for line in response.json["full_translation"]] == ["税別", "そば ¥1,200"]
     assert "税別" in response.json["full_translation"][0]["translation"]
+
+
+def test_menu_keeps_nonempty_option_and_ignores_blank_price(client, auth, gemini):
+    option = {"original_name": "大", "translated_name": "大份", "price_text": " ", "price_amount": " ",
+              "currency": " "}
+    dish = dict(DISH, currency=None, declared_ingredients=[], options=[option, dict(option, original_name=" ",
+                                                                                      translated_name=" ")])
+    section = {"original_name": None, "translated_name": None, "items": [dish]}
+    gemini.return_value.models.generate_content.return_value.text = menu_output([section])
+    data = post(client, auth, mode="menu").json
+    assert data["status"] == "partial"
+    assert data["result"]["sections"][0]["items"][0]["options"] == [
+        dict(option, price_text=None, price_amount=None, currency=None),
+    ]
 
 
 def test_menu_keeps_option_price_when_name_is_blank(client, auth, gemini):

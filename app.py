@@ -13,7 +13,6 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
-from itertools import zip_longest
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -42,6 +41,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     ValidationError,
     field_validator,
     model_validator,
@@ -760,10 +760,15 @@ class ProductInfo(TranslationFields):
     ai_notes: list[str]
 
 
+def optional_menu_text(value):
+    return None if isinstance(value, str) and not value.strip() else value
+
+
 class MenuPrice(TranslationFields):
     currency: str | None = Field(pattern=r'^[A-Z]{3}$')
     price_text: str | None
     price_amount: str | None = Field(pattern=r'^[0-9]{1,12}(\.[0-9]{1,6})?$')
+    _normalize_price = field_validator('price_text', 'price_amount', 'currency', mode='before')(optional_menu_text)
 
     @model_validator(mode='after')
     def verify_price(self):
@@ -796,10 +801,6 @@ class MenuPrice(TranslationFields):
         return self
 
 
-def optional_menu_text(value):
-    return None if isinstance(value, str) and not value.strip() else value
-
-
 class MenuOption(MenuPrice):
     original_name: str | None = None
     translated_name: str | None = None
@@ -826,9 +827,9 @@ class MenuItem(MenuPrice):
     )
 
     _normalize_text = field_validator(
-        'original_name', 'translated_name', 'description', 'original_description',
-        'price_text', 'price_amount', 'currency', mode='before',
+        'original_name', 'translated_name', 'description', 'original_description', mode='before',
     )(optional_menu_text)
+    _unverified: dict[str, list[str]] = PrivateAttr(default_factory=dict)
 
     @field_validator('declared_ingredients', 'declared_allergens', 'notes',
                      'original_declared_ingredients', 'original_declared_allergens', 'original_notes', mode='before')
@@ -840,15 +841,48 @@ class MenuItem(MenuPrice):
 
     def details(self):
         return (
-            ('標示食材', self.original_declared_ingredients, self.declared_ingredients),
-            ('標示過敏原', self.original_declared_allergens, self.declared_allergens),
-            ('備註', self.original_notes, self.notes),
+            ('declared_ingredients', '食材', self.original_declared_ingredients, self.declared_ingredients),
+            ('declared_allergens', '過敏原', self.original_declared_allergens, self.declared_allergens),
+            ('notes', '備註', self.original_notes, self.notes),
         )
 
     def has_content(self):
         return bool(self.original_name or self.translated_name or self.price_text
-                    or self.original_description or self.description or self.options
-                    or any(any(original) or any(translated) for _, original, translated in self.details()))
+                    or self.original_description or self.description or self.options or self._unverified
+                    or any(any(original) or any(translated) for _, _, original, translated in self.details()))
+
+    def detail_lines(self, image_index):
+        lines = []
+        partial = False
+        for key, label, original, translated in self.details():
+            title = label if key == 'notes' else f'標示{label}'
+            visible = []
+            if len(original) != len(translated):
+                # An omitted entry could be anywhere. Do not infer a pairing from the shorter list.
+                pairs = [([o for o in original if o], []), ([], [t for t in translated if t])]
+                partial = True
+            elif all(original) and all(translated):
+                pairs = [(original, translated)]
+            else:
+                pairs = [([o] if o else [], [t] if t else []) for o, t in zip(original, translated)]
+                partial = True
+            for sources, targets in pairs:
+                if not sources and not targets:
+                    continue
+                if not sources:
+                    value = f'AI 未核實{label}：' + '、'.join(targets)
+                    if key == 'notes':
+                        visible.append(value)
+                    else:
+                        self._unverified.setdefault(key, []).extend(targets)
+                else:
+                    visible.extend(targets or [f'{source}（譯文未辨識）' for source in sources])
+                    value = f'{title}：' + ('、'.join(targets) or '、'.join(sources) + '（譯文未辨識）')
+                lines.append(TranslationLine(
+                    image_index=image_index, original='、'.join(sources) or '（原文未辨識）', translation=value,
+                ))
+            setattr(self, key, visible)
+        return lines, partial
 
 
 class MenuNote(TranslationFields):
@@ -937,8 +971,11 @@ class MenuOutput(TranslationFields):
                 lines.extend(notes[0])
                 visible_items = []
                 for index, item in enumerate(section.items, start=1):
-                    item.options = [option for option in item.options
+                    options = [option for option in item.options
                                     if option.original_name or option.translated_name or option.price_text]
+                    if len(options) != len(item.options):
+                        self.status = 'partial'
+                    item.options = options
                     if not item.has_content():
                         self.status = 'partial'
                         lines.extend(notes[index])
@@ -979,23 +1016,13 @@ class MenuOutput(TranslationFields):
                             translation=f'AI 未核實說明：{item.description}',
                         ))
                         item.description = None
-                    for title, original, translated in item.details():
-                        if not original and not translated:
-                            continue
-                        if len(original) == len(translated) and all(original) and all(translated):
-                            lines.append(TranslationLine(
-                                image_index=section.image_index, original='、'.join(original),
-                                translation=f'{title}：' + '、'.join(translated),
-                            ))
-                            continue
+                    detail_lines, incomplete = item.detail_lines(section.image_index)
+                    lines.extend(detail_lines)
+                    if incomplete:
                         self.status = 'partial'
-                        for source, target in zip_longest(original, translated):
-                            if source or target:
-                                lines.append(TranslationLine(
-                                    image_index=section.image_index, original=source or '（原文未辨識）',
-                                    translation=f'{title}：' + (target or f'{source}（譯文未辨識）'),
-                                ))
                     item.options = [option for option in item.options if option.original_name or option.price_text]
+                    if item.original_description and not item.description:
+                        item.description = f'{item.original_description}（譯文未辨識）'
                     if item.has_content():
                         visible_items.append(item)
                     lines.extend(notes[index])
@@ -1123,14 +1150,14 @@ def translation_result(output, mode, count):
         payload = response_data.model_dump()
         payload['result'] = output.result.model_dump()
         payload['result']['sections'] = [section for section in payload['result']['sections'] if section['items']]
-        for section in payload['result']['sections']:
+        visible = (section for section in output.result.sections if section.items)
+        for section, source in zip(payload['result']['sections'], visible, strict=True):
             section.pop('other_text')
             section.pop('image_index')
-            for item in section['items']:
+            for item, dish in zip(section['items'], source.items, strict=True):
                 item.pop('original_description')
-                for key in ('declared_ingredients', 'declared_allergens', 'notes'):
-                    item[key] = [text for text in item[key] if text]
-                item.update(possible_ingredients=[], possible_allergens=[])
+                item.update(possible_ingredients=dish._unverified.get('declared_ingredients', []),
+                            possible_allergens=dish._unverified.get('declared_allergens', []))
     response = jsonify(
         id=str(uuid.uuid4()), schema_version=1,
         created_at=datetime.now(UTC_TIMEZONE).isoformat().replace('+00:00', 'Z'),
