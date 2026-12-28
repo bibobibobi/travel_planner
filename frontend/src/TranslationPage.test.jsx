@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import App from './App'
+import TranslationPage from './TranslationPage'
 import { authClient } from './authClient'
 import { compressPhoto } from './translationUtils'
 
@@ -68,7 +69,77 @@ beforeEach(() => {
   refresh.mockReset().mockResolvedValue(reply(200, { access_token: 'valid' }))
   vi.spyOn(window, 'confirm').mockReturnValue(true)
 })
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  delete navigator.clipboard
+  delete document.execCommand
+})
+
+function showCopyButton(clipboard, execCommand) {
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: clipboard })
+  document.execCommand = execCommand
+  const data = {
+    ...menu,
+    full_translation: [
+      { image_index: 0, original: 'そば', translation: '蕎麥麵 ¥800' },
+      { image_index: 1, original: '大', translation: '大份\n含稅' },
+    ],
+  }
+  render(<TranslationPage session={{ mode: 'menu', photos: [], data }} />)
+  return screen.getByRole('button', { name: '複製譯文' })
+}
+
+it('等 Clipboard API 確認寫入才顯示成功，完整保留換行和照片順序', async () => {
+  let resolveWrite
+  const writeText = vi.fn(() => new Promise(resolve => { resolveWrite = resolve }))
+  const fallback = vi.fn()
+  const button = showCopyButton({ writeText }, fallback)
+  fireEvent.click(button)
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('蕎麥麵 ¥800\n大份\n含稅')
+  expect(screen.queryByText('已複製譯文')).toBeNull()
+  await act(async () => resolveWrite())
+  expect(screen.getByText('已複製譯文')).toBeTruthy()
+  expect(fallback).not.toHaveBeenCalled()
+})
+
+it.each(['不可用', '拒絕權限', '同步拋錯'])('Clipboard API %s 時一鍵複製並清除暫存文字框', async reason => {
+  const writeText = vi.fn(() => {
+    if (reason === '同步拋錯') throw new Error()
+    return Promise.reject(new DOMException('Denied', 'NotAllowedError'))
+  })
+  const fallback = vi.fn(() => {
+    const field = document.activeElement
+    expect(field.readOnly).toBe(true)
+    expect(field.value).toBe('蕎麥麵 ¥800\n大份\n含稅')
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, field.value.length])
+    return true
+  })
+  const button = showCopyButton(reason === '不可用' ? undefined : { writeText }, fallback)
+  button.focus()
+  fireEvent.click(button)
+  await screen.findByText('已複製譯文')
+  expect(fallback).toHaveBeenCalledExactlyOnceWith('copy')
+  expect(document.querySelector('textarea')).toBeNull()
+  expect(document.activeElement).toBe(button)
+  expect(screen.getByText('完整原文與譯文').parentNode.open).toBe(false)
+})
+
+it.each(['拒絕', '拋錯', '不支援'])('相容複製%s時清除上一次成功提示', async reason => {
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error())
+  const fallback = reason === '不支援' ? undefined : () => {
+    if (reason === '拋錯') throw new Error()
+    return false
+  }
+  const button = showCopyButton({ writeText }, fallback)
+  fireEvent.click(button)
+  await screen.findByText('已複製譯文')
+  fireEvent.click(button)
+  await screen.findByText(/複製失敗/)
+  expect(screen.queryByText('已複製譯文')).toBeNull()
+  expect(document.querySelector('textarea')).toBeNull()
+})
 
 it('沒有旅程也可拍照、替換、移動、放大及刪除，主動開始才按順序送出', async () => {
   await start()

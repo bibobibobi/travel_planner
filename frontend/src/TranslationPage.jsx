@@ -123,20 +123,66 @@ function Menu({ sections, rates }) {
   </section>)
 }
 
+function copyWithSelection(text) {
+  const previous = document.activeElement
+  const selection = window.getSelection()
+  const ranges = []
+  for (let i = 0; i < selection?.rangeCount; i++) ranges.push(selection.getRangeAt(i).cloneRange())
+  const field = document.createElement('textarea')
+  field.value = text
+  field.readOnly = true
+  field.tabIndex = -1
+  // Keep the field selectable on iOS without opening the keyboard or scrolling.
+  Object.assign(field.style, { position: 'fixed', top: '0', left: '0', opacity: '0', fontSize: '16px' })
+  document.body.appendChild(field)
+  try {
+    field.focus({ preventScroll: true })
+    field.select()
+    field.setSelectionRange(0, field.value.length)
+    return document.execCommand?.('copy') === true
+  } finally {
+    field.remove()
+    previous?.focus?.({ preventScroll: true })
+    if (selection) {
+      selection.removeAllRanges()
+      ranges.forEach(range => selection.addRange(range))
+    }
+  }
+}
+
+async function copyTranslation(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // A browser may expose the API but reject writes for this origin or permission.
+  }
+  try {
+    return copyWithSelection(text)
+  } catch {
+    return false
+  }
+}
+
 function Results({ data }) {
   const [feedback, setFeedback] = useState('')
+  const [copying, setCopying] = useState(false)
   const { result, full_translation: lines } = data
   const warnings = data.type === 'product' ? [...data.warnings, ...result.warnings] : data.warnings
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(lines.map(line => line.translation).join('\n'))
-      setFeedback('已複製譯文')
-    } catch { setFeedback('請展開文字對照，長按譯文複製。') }
+    if (copying) return
+    setFeedback('')
+    setCopying(true)
+    const copied = await copyTranslation(lines.map(line => line.translation).join('\n'))
+    setCopying(false)
+    setFeedback(copied ? '已複製譯文' : '複製失敗，請檢查瀏覽器剪貼簿權限後重試。')
   }
   return <section className="tr-results" aria-label="翻譯結果">
     <div className="tr-row">
       <strong role="status">{data.status === 'partial' ? '部分辨識成功' : '翻譯完成'}</strong>
-      <button onClick={copy}><Copy />複製譯文</button>
+      <button onClick={copy} aria-disabled={copying}><Copy />複製譯文</button>
     </div>
     <p aria-live="polite">{feedback}</p>
     <div className="tr-notice">
