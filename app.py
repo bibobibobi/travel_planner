@@ -7,6 +7,7 @@ import math
 import os
 import re
 import secrets
+import struct
 import threading
 import time
 import uuid
@@ -1082,7 +1083,7 @@ def translate():
         try:
             try:
                 parts = [translation_image(file) for file in files]
-            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            except (OSError, ValueError, SyntaxError, struct.error, Image.DecompressionBombError):
                 return translation_error(400, 'invalid_image', '請選擇 2,000 萬像素內的 JPEG、PNG 或 WebP，HEIC 請先轉為 JPEG。')
             result = translate_images(mode, parts, key, model)
             if not valid_auth_session(claims['sid'], user):

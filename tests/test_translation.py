@@ -1,5 +1,7 @@
 import io
 import json
+import struct
+import zlib
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import Mock
@@ -179,6 +181,17 @@ def test_reject_before_ai(client, auth, gemini, params, status):
     response = post(client, auth, **params)
     assert response.status_code == status
     assert response.json["code"] and response.json["error"]
+    gemini.assert_not_called()
+
+
+@pytest.mark.parametrize("kind", [b"cHRM", b"gAMA"])
+def test_corrupt_png_metadata_after_pixels(client, auth, app, gemini, kind):
+    # A valid CRC lets verify() pass. The decoder only reads the short chunk during load().
+    chunk = kind + b"\0"
+    malformed = PNG[:-12] + struct.pack(">I", 1) + chunk + struct.pack(">I", zlib.crc32(chunk)) + PNG[-12:]
+    response = post(client, auth, [malformed])
+    assert response.status_code == 400 and response.json["code"] == "invalid_image"
+    assert not app.extensions["translation_limit"].active
     gemini.assert_not_called()
 
 
