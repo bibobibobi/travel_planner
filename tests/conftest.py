@@ -43,11 +43,16 @@ def session_access_token(identity, **kwargs):
 
 
 @pytest.fixture
-def app(tmp_path):
+def test_database_uri():
+    return "sqlite://"
+
+
+@pytest.fixture
+def app(tmp_path, test_database_uri):
     app = create_app(
         {
             "TESTING": True,
-            "SQLALCHEMY_DATABASE_URI": "sqlite://",
+            "SQLALCHEMY_DATABASE_URI": test_database_uri,
             "UPLOAD_FOLDER": str(tmp_path / "uploads"),
             "JWT_SECRET_KEY": "test-jwt-secret-key-with-32-bytes",
             "SECRET_KEY": "test-flask-secret",
