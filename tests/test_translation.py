@@ -69,6 +69,19 @@ def output(result=PRODUCT, **changes):
     )
 
 
+def menu_output(sections):
+    return json.dumps({
+        "status": "complete", "source_language": "ja", "warnings": [],
+        "result": {"sections": [
+            dict(section, image_index=section.get("image_index", 0), other_text=[],
+                 items=[dict({k: v for k, v in item.items() if not k.startswith("possible_")},
+                             original_description=item.get("original_description"))
+                        for item in section["items"]])
+            for section in sections
+        ]},
+    })
+
+
 @pytest.fixture
 def auth(app):
     with app.app_context():
@@ -219,11 +232,12 @@ def test_menu_prices_and_order(client, auth, gemini, monkeypatch, source):
     ]
     sections = [
         {"original_name": "麺", "translated_name": "麵類", "items": items},
-        {"original_name": None, "translated_name": None, "items": [DISH]},
+        {"original_name": None, "translated_name": None, "items": [dict(DISH)]},
     ]
-    gemini.return_value.models.generate_content.return_value.text = output(
-        {"sections": sections}
-    )
+    for section in sections:
+        for item in section["items"]:
+            item.update(possible_ingredients=[], possible_allergens=[])
+    gemini.return_value.models.generate_content.return_value.text = menu_output(sections)
 
     def rate(code):
         if code == "EUR":
@@ -240,6 +254,94 @@ def test_menu_prices_and_order(client, auth, gemini, monkeypatch, source):
     for price in (options[1], items[1], items[3]):
         price["price_amount"] = None
     assert data["result"]["sections"] == sections
+
+
+def test_vertical_menu_keeps_each_column_and_repeated_dishes(client, auth, monkeypatch):
+    def dish(name, translated, price, **extra):
+        return dict(DISH, original_name=name, translated_name=translated, price_text=price,
+                    price_amount=price, declared_ingredients=[], **extra)
+
+    pork = dish("豚トロ", "豬頸肉", "780", original_description="大葉と梅肉ソース",
+                description="搭配紫蘇與梅肉醬")
+    sections = [
+        {"original_name": "牛ホルモン", "translated_name": "牛內臟", "items": [
+            dish("並ハツ", "普通牛舌", "580", description="無來源的介紹"),
+        ]},
+        {"original_name": "豚ホルモン", "translated_name": "豬內臟", "items": [
+            pork, dish("コブクロ", "豬子宮", "480"),
+        ]},
+        {"original_name": "精肉系", "translated_name": "精肉類", "items": [
+            dish("炙りカルビ", "炙烤牛肋肉", "899"),
+            dish("タンすじ（塩・たれ）", "牛舌筋", "680"), dish("タン下塩", "牛舌下部肉", "580"),
+        ]},
+        {"image_index": 1, "original_name": None, "translated_name": None, "items": [pork]},
+    ]
+    sent = []
+
+    def send(_self, request, **_kwargs):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "candidates": [{"content": {"parts": [{"text": menu_output(sections)}]}}],
+        })
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    monkeypatch.setattr(backend.genai, "Client", SDKClient)
+    monkeypatch.setattr(backend, "get_twd_rate", lambda _: backend.ExchangeRate(0.21, "cache"))
+    response = post(client, auth, [PNG, PNG], mode="menu")
+    assert response.status_code == 200
+    assert len(sent) == 1
+    parts = sent[0]["contents"][0]["parts"]
+    assert len(parts) == 2
+    assert all(p["mediaResolution"]["level"] == "MEDIA_RESOLUTION_HIGH" for p in parts)
+    prompt = sent[0]["systemInstruction"]["parts"][0]["text"]
+    assert all(word in prompt for word in ("右往左", "同一欄", "並ハツ", "タンすじ", "コブクロ", "炙り"))
+    schema = sent[0]["generationConfig"]["responseJsonSchema"]
+    assert "full_translation" not in schema["properties"]
+    assert "original_description" in schema["$defs"]["MenuItem"]["required"]
+    data = response.json
+    items = [item for group in data["result"]["sections"] for item in group["items"]]
+    assert [(i["original_name"], i["price_text"]) for i in items] == [
+        ("並ハツ", "580"), ("豚トロ", "780"), ("コブクロ", "480"), ("炙りカルビ", "899"),
+        ("タンすじ（塩・たれ）", "680"), ("タン下塩", "580"), ("豚トロ", "780"),
+    ]
+    assert items[0]["translated_name"] == "普通牛心" and items[0]["description"] is None
+    assert items[1]["description"] == "搭配紫蘇與梅肉醬"
+    assert all(not item["possible_allergens"] for item in items)
+    assert [line["original"] for line in data["full_translation"]] == [
+        "牛ホルモン", "並ハツ 580", "豚ホルモン", "豚トロ 780", "大葉と梅肉ソース",
+        "コブクロ 480", "精肉系", "炙りカルビ 899", "タンすじ（塩・たれ） 680", "タン下塩 580",
+        "豚トロ 780", "大葉と梅肉ソース",
+    ]
+    assert data["full_translation"][-1]["image_index"] == 1
+
+
+def test_menu_does_not_assign_meat_without_matching_category(client, auth, gemini):
+    item = dict(DISH, original_name="並ハツ", translated_name="普通心臟", currency=None)
+    section = {"original_name": None, "translated_name": None, "items": [item]}
+    gemini.return_value.models.generate_content.return_value.text = menu_output([section])
+    data = post(client, auth, mode="menu").json
+    assert data["result"]["sections"][0]["items"][0]["translated_name"] == "普通心臟"
+
+
+def test_menu_unconfirmed_name_and_price_are_not_invented(client, auth, gemini):
+    item = dict(DISH, original_name=None, price_text=None, currency=None)
+    section = {"original_name": None, "translated_name": "推測分類", "items": [item]}
+    gemini.return_value.models.generate_content.return_value.text = menu_output([section])
+    data = post(client, auth, mode="menu").json
+    assert data["status"] == "partial" and data["warnings"] and not data["exchange_rates"]
+    group = data["result"]["sections"][0]
+    assert group["translated_name"] is None
+    dish = group["items"][0]
+    assert all(dish[k] is None for k in ("translated_name", "price_text", "price_amount", "currency"))
+
+
+@pytest.mark.parametrize("pages", [[1], [1, 0]])
+def test_menu_rejects_invalid_page_order(client, auth, gemini, pages):
+    sections = [{"original_name": None, "translated_name": None, "image_index": page, "items": [DISH]}
+                for page in pages]
+    gemini.return_value.models.generate_content.return_value.text = menu_output(sections)
+    response = post(client, auth, [PNG] * len(pages), mode="menu")
+    assert response.status_code == 422 and response.json["code"] == "invalid_result"
 
 
 @pytest.mark.parametrize(

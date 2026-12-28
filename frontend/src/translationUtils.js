@@ -6,7 +6,7 @@ export function supported(file) {
 }
 
 // The browser applies EXIF orientation when decoding into an HTMLImageElement.
-export async function compressPhoto(url, signal) {
+export async function compressPhoto(url, signal, mode = 'product') {
   const image = new Image()
   image.src = url
   const cancel = () => image.removeAttribute('src')
@@ -17,7 +17,10 @@ export async function compressPhoto(url, signal) {
     const { naturalWidth: width, naturalHeight: height } = image
     if (!width || !height) throw new Error(formatHint)
     const context = canvas.getContext('2d')
-    for (const [edge, quality] of [[2048, 0.88], [1800, 0.82], [1600, 0.76]]) {
+    const sizes = mode === 'menu'
+      ? [[2400, 0.95], [2048, 0.92], [1800, 0.88], [1600, 0.82]]
+      : [[2048, 0.88], [1800, 0.82], [1600, 0.76]]
+    for (const [edge, quality] of sizes) {
       signal.throwIfAborted()
       const scale = Math.min(1, edge / Math.max(width, height))
       canvas.width = Math.max(1, Math.round(width * scale))
@@ -25,6 +28,11 @@ export async function compressPhoto(url, signal) {
       context.fillStyle = '#fff'
       context.fillRect(0, 0, canvas.width, canvas.height)
       context.drawImage(image, 0, 0, canvas.width, canvas.height)
+      if (mode === 'menu' && scale === 1 && edge === 2400) {
+        const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'))
+        signal.throwIfAborted()
+        if (png && png.size <= 3 * 1024 ** 2) return png
+      }
       const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', quality))
       if (blob && blob.size <= 3 * 1024 ** 2) return blob
     }

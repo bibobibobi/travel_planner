@@ -98,9 +98,9 @@ export default function useTranslation() {
       const body = new FormData()
       body.append('mode', mode)
       for (const url of photos) {
-        const blob = await compressPhoto(url, signal)
+        const blob = await compressPhoto(url, signal, mode)
         signal.throwIfAborted()
-        body.append('images', blob, 'photo.jpg')
+        body.append('images', blob, blob.type === 'image/png' ? 'photo.png' : 'photo.jpg')
       }
       uploading = true
       const response = await apiFetch(endpoint, { method: 'POST', body, signal, localErrors: true })

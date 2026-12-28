@@ -40,8 +40,10 @@
 - `POST /api/translate` 需要有效 JWT，使用 multipart 的 `mode`（`product` 或 `menu`）及依序重複的 `images`。
   回應版本為 1，完整或部分成功分別標為 `complete` 或 `partial`，原文對照的 `image_index` 從 0 開始。
 - API 接受靜態 JPEG、PNG、WebP，每張最多 8 MiB、2,000 萬像素，整次請求含表單最多 10 MiB。
-  手機 HEIC 請先轉為 JPEG。瀏覽器逐張轉 JPEG，長邊最多 2,048 像素、起始品質 0.88，
-  超過 3 MiB 時降至 1,800 或 1,600 像素，不放大小圖。
+  手機 HEIC 請先轉為 JPEG。商品沿用長邊 2,048 像素、起始品質 0.88 的 JPEG。
+  菜單長邊最多 2,400 像素，原尺寸可容納時優先用 PNG，否則從 JPEG 品質 0.95 開始。
+  每張超過 3 MiB 時逐步降低尺寸和品質，不放大小圖。菜單使用 Gemini 3 的高解析度圖片設定，
+  每次仍送出一個請求。菜名、價格與說明依原欄位配對，無法確認時留空並提示核對原圖。
 - Gemini SDK 逾時設定為 30 秒，瀏覽器等候上限為 60 秒。上線前應核對實際 Nginx 的
   `client_max_body_size`、`proxy_read_timeout` 和 Gunicorn 逾時，代理可能提早拒絕請求。
 

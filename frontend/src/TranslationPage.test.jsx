@@ -236,3 +236,33 @@ it('保持比例，小圖不放大，超出預算時自動降低尺寸及品質'
   await compressPhoto('blob:2', signal)
   expect(draw.mock.lastCall.slice(3)).toEqual([200, 300])
 })
+
+it('直排菜單小圖保留原尺寸及無損 PNG，依序送出', async () => {
+  vi.stubGlobal('Image', class extends Image { naturalWidth = 1000; naturalHeight = 666 })
+  encode.mockImplementation((cb, type) => cb(new Blob(['menu'], { type })))
+  await start()
+  click('菜單')
+  pick(2)
+  translate.mockResolvedValue(reply(200, menu))
+  click('開始翻譯')
+  await screen.findByText('蕎麥麵')
+  expect(draw.mock.calls.map(args => args.slice(3))).toEqual([[1000, 666], [1000, 666]])
+  expect(translate).toHaveBeenCalledTimes(1)
+  const files = translate.mock.calls[0][0].body.getAll('images')
+  expect(files.map(file => [file.name, file.type])).toEqual([
+    ['photo.png', 'image/png'], ['photo.png', 'image/png'],
+  ])
+})
+
+it('菜單超出預算時維持長寬比並改用高品質 JPEG', async () => {
+  const { signal } = new AbortController()
+  encode.mockImplementationOnce(cb => cb({ size: 4 * 1024 ** 2 }))
+  await compressPhoto('blob:1', signal, 'menu')
+  expect(draw.mock.calls.map(args => args.slice(3))).toEqual([[2400, 1200], [2048, 1024]])
+  expect(encode.mock.calls.map(args => args[2])).toEqual([0.95, 0.92])
+  vi.stubGlobal('Image', class extends Image { naturalWidth = 1000; naturalHeight = 666 })
+  encode.mockImplementationOnce(cb => cb({ size: 4 * 1024 ** 2 }))
+  await compressPhoto('blob:2', signal, 'menu')
+  expect(encode.mock.calls.slice(-2).map(args => args[1])).toEqual(['image/png', 'image/jpeg'])
+  expect(draw.mock.lastCall.slice(3)).toEqual([1000, 666])
+})
