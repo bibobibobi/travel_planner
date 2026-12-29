@@ -18,10 +18,11 @@ export function parseReceiptDescription(description) {
   return { details: { ...source, store_name: text(source.store_name), items }, manual: '' };
 }
 
-export function receiptTitle(expense) {
-  const { details, manual } = parseReceiptDescription(expense.description);
-  if (details?.store_name) return `${details.store_name}${details.items.length ? ` · ${details.items.length} 項明細` : ''}`;
+export function receiptTitle(expense, { compact = false, parsed = parseReceiptDescription(expense.description) } = {}) {
+  const { details, manual } = parsed;
+  if (details?.store_name) return `${details.store_name}${!compact && details.items.length ? ` · ${details.items.length} 項明細` : ''}`;
   const firstName = details?.items.map(item => text(item.name)).find(Boolean);
-  if (firstName) return `${firstName}${details.items.length > 1 ? ` 等 ${details.items.length} 項明細` : ''}`;
+  if (firstName) return `${firstName}${!compact && details.items.length > 1 ? ` 等 ${details.items.length} 項明細` : ''}`;
+  if (compact) return manual || '未命名記帳';
   return manual || text(expense.category) || '其他';
 }

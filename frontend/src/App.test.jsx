@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
+import { readFileSync } from 'node:fs';
 
 const socket = vi.hoisted(() => ({ connected: false, connect: vi.fn(), on: vi.fn(), off: vi.fn(), disconnect: vi.fn(), io: { on: vi.fn(), off: vi.fn() } }));
 const connect = vi.hoisted(() => vi.fn(() => socket));
@@ -292,7 +293,7 @@ describe('登入初始化', () => {
     expect(cardTitle.closest('.expense-row').textContent).toContain('1 項明細');
     expect(cardTitle.closest('.expense-row').querySelector('.expense-meta').textContent).not.toContain('Day 1');
     fireEvent.change(screen.getByLabelText('篩選記帳日期'), { target: { value: '1' } });
-    expect(screen.getByText('商店').closest('.expense-row').querySelector('.expense-meta').textContent).toContain('Day 1');
+    expect(screen.getByText('商店').closest('.expense-row').querySelector('.expense-meta').textContent).toBe('1 項明細');
     fireEvent.click(screen.getByText('商店'));
     const detail = screen.getByRole('dialog', { name: '收據詳情' });
     expect(detail.textContent).toContain('茶 × 2');
@@ -887,7 +888,7 @@ describe('登入初始化', () => {
     fireEvent.click(await screen.findByText('統計旅程'));
     fireEvent.click(screen.getByRole('button', { name: '記帳本' }));
     await screen.findByText('午餐');
-    const summary = screen.getByRole('button', { name: /目前總花費/ });
+    const summary = screen.getByRole('button', { name: /旅程總花費/ });
     expect(summary.getAttribute('aria-expanded')).toBe('false');
     expect(summary.textContent).toContain('90 TWD');
     expect(summary.textContent).toContain('含估算匯率');
@@ -902,14 +903,16 @@ describe('登入初始化', () => {
     fireEvent.change(screen.getByLabelText('篩選記帳日期'), { target: { value: '2' } });
     expect(summary.getAttribute('aria-expanded')).toBe('true');
     expect(summary.textContent).toContain('40 TWD');
-    expect(summary.textContent).toContain('旅程總支出 ≈ 90 TWD（含估算匯率）');
+    expect(summary.textContent).toContain('Day 2 花費');
+    expect(summary.textContent).not.toContain('旅程總支出');
+    expect(screen.getByText('旅程總支出 ≈ 90 TWD（含估算匯率）')).toBeTruthy();
     expect(screen.queryByText('10 CNY')).toBeNull();
     entries[1] = { ...entries[1], amount: 300, twd_amount: 60 };
     await waitFor(() => expect(handlers.expenses_updated).toBeTypeOf('function'));
     act(() => handlers.expenses_updated());
     await waitFor(() => expect(summary.textContent).toContain('60 TWD'));
     expect(summary.getAttribute('aria-expanded')).toBe('true');
-    expect(summary.textContent).toContain('110 TWD');
+    expect(screen.getByText('旅程總支出 ≈ 110 TWD（含估算匯率）')).toBeTruthy();
     fireEvent.change(screen.getByPlaceholderText('金額 (JPY)'), { target: { value: '10' } });
     fireEvent.click(screen.getByRole('button', { name: '＋ 記一筆' }));
     await waitFor(() => expect(fetch.mock.calls.some(([url, options]) => url.endsWith('/api/expenses') && options?.method === 'POST')).toBe(true));
@@ -917,6 +920,136 @@ describe('登入初始化', () => {
     fireEvent.click(summary);
     expect(summary.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByText('原始幣別')).toBeNull();
+    expect(summary.textContent).toBe('Day 2 花費≈ 60 TWD');
+    expect(screen.getByText('車票').closest('.expense-row').querySelector('.expense-meta')).toBeNull();
+  });
+  it('記帳列表以圖示標示類別，詳情保留完整名稱', async () => {
+    const title = '東京迪士尼樂園一日門票與快速通關套票'.repeat(4);
+    const trip = { id: 1, title: '東京旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
+    const expense = { id: 1, amount: 12000, currency: 'JPY', twd_amount: 2600, category: '其他', day_number: 0, description: title };
+    fetch.mockImplementation(async url => {
+      if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' });
+      if (url.endsWith('/api/auth/refresh')) return reply(200, { access_token: 'valid' });
+      if (url.endsWith('/api/trips')) return reply(200, [trip]);
+      if (url.includes('/api/expenses?')) return reply(200, [expense, { ...expense, id: 2, category: '交通', description: '' }]);
+      return reply(200, []);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText(trip.title));
+    fireEvent.click(screen.getByRole('button', { name: '記帳本' }));
+    const row = (await screen.findByText(title)).closest('button');
+    const icon = within(row).getByRole('img', { name: '其他' });
+    expect(icon.querySelector('.lucide-ellipsis')).toBeTruthy();
+    expect(row.textContent).not.toContain('其他');
+    expect(row.querySelector('.expense-meta')).toBeNull();
+    const unnamed = screen.getByText('未命名記帳').closest('button');
+    expect(within(unnamed).getByRole('img', { name: '交通' })).toBeTruthy();
+    expect(unnamed.textContent).not.toContain('交通');
+    const filter = screen.getByLabelText('篩選記帳日期');
+    fireEvent.change(filter, { target: { value: '0' } });
+    expect(screen.getByRole('button', { name: /事前預約花費/ }).textContent).toBe('事前預約花費≈ 5,200 TWD');
+    expect(row.querySelector('.expense-meta')).toBeNull();
+    expect(row.textContent).not.toContain('事前預約');
+    expect(screen.getByRole('button', { name: '新增記帳' }).closest('.expense-actions')).toBeTruthy();
+    expect(document.querySelector('.expense-toolbar .add-fab')).toBeNull();
+    fireEvent.click(row);
+    const detail = screen.getByRole('dialog', { name: '收據詳情' });
+    expect(within(detail).getByText(title)).toBeTruthy();
+    expect(detail.textContent).toContain('其他');
+  });
+  it('320px 行程日期與大額花費可以換行，水平裁切只套用於記帳頁', async () => {
+    vi.stubGlobal('matchMedia', query => ({ matches: query === '(max-width: 768px)' }));
+    const trip = { id: 1, title: '窄螢幕旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
+    fetch.mockImplementation(async url => {
+      if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' });
+      if (url.endsWith('/api/auth/refresh')) return reply(200, { access_token: 'valid' });
+      if (url.endsWith('/api/trips')) return reply(200, [trip]);
+      if (url.includes('/api/expenses?')) return reply(200, [
+        { id: 1, amount: 1000000000, currency: 'TWD', twd_amount: 1000000000, category: '住宿', day_number: 1, description: '住宿費' },
+      ]);
+      return reply(200, []);
+    });
+    // jsdom 不會套用媒體查詢，直接比對窄螢幕規則與各分頁的實際 DOM。
+    const styles = new CSSStyleSheet();
+    styles.replaceSync(readFileSync('src/App.css', 'utf8'));
+    const narrow = [...styles.cssRules].find(rule => rule.conditionText === '(max-width: 360px)');
+    const clipped = [...narrow.cssRules].filter(rule => rule.style?.getPropertyValue('overflow-x') === 'clip');
+    const clipsTrip = () => clipped.some(rule => document.querySelector('.trip-view').matches(rule.selectorText));
+    render(<App />);
+    fireEvent.click(await screen.findByText(trip.title));
+    const total = await screen.findByRole('button', { name: /1,000,000,000 TWD/ });
+    const header = total.closest('.day-section-header');
+    const date = within(header).getByText('Day 1 (1/1)');
+    const property = (element, name) => [...styles.cssRules]
+      .filter(rule => rule.style?.getPropertyValue(name) && element.matches(rule.selectorText))
+      .at(-1)?.style.getPropertyValue(name);
+    expect(property(header, 'flex-wrap')).toBe('wrap');
+    for (const element of [date, total]) {
+      expect(property(element, 'max-width')).toBe('100%');
+      expect(property(element, 'overflow-wrap')).toBe('anywhere');
+      expect(property(element, 'white-space')).not.toBe('nowrap');
+    }
+    expect(clipsTrip()).toBe(false);
+    fireEvent.click(total);
+    expect(clipsTrip()).toBe(true);
+    expect(screen.getByRole('button', { name: /Day 1 花費/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '購物' }));
+    expect(clipsTrip()).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '行程' }));
+    expect(clipsTrip()).toBe(false);
+  });
+  it('手機底部花費統計及切換分頁都保留記帳列表捲動位置', async () => {
+    vi.stubGlobal('matchMedia', query => ({ matches: query === '(max-width: 768px)' }));
+    const trip = { id: 1, title: '記帳旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
+    fetch.mockImplementation(async url => {
+      if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' });
+      if (url.endsWith('/api/auth/refresh')) return reply(200, { access_token: 'valid' });
+      if (url.endsWith('/api/trips')) return reply(200, [trip]);
+      if (url.includes('/api/expenses?')) return reply(200, [
+        { id: 1, amount: 100, currency: 'CNY', twd_amount: 495, rate_source: 'fallback', category: '飲食', day_number: 1, description: '午餐' },
+        { id: 2, amount: 10, currency: 'USD', twd_amount: 320, rate_source: 'cache', category: '飲食', day_number: 2, description: '晚餐' },
+      ]);
+      return reply(200, []);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText(trip.title));
+    const tabs = within(screen.getByRole('navigation', { name: '行程頁面導覽' }));
+    fireEvent.click(tabs.getByRole('button', { name: '記帳' }));
+    const list = (await screen.findByText('午餐')).closest('ul');
+    list.scrollTop = 560;
+    const summary = screen.getByRole('button', { name: /旅程總花費/ });
+    expect(summary.closest('.expense-actions')).toBeTruthy();
+    expect(summary.textContent).toBe('旅程總花費≈ 815 TWD');
+    expect(summary.querySelector('.lucide-chevron-up')).toBeTruthy();
+    expect(document.querySelector('.expense-summary')).toBeNull();
+    summary.focus();
+    fireEvent.click(summary);
+    const sheet = screen.getByRole('dialog', { name: '旅程總花費' });
+    expect(sheet.textContent).toContain('含估算匯率');
+    expect(sheet.textContent).toContain('100 CNY');
+    const categories = within(sheet).getByLabelText('消費分類統計');
+    expect(categories.textContent).toContain('飲食');
+    expect(categories.querySelector('.expense-category-twd').textContent).toBe('≈ 815 TWD');
+    expect(categories.querySelector('.expense-category-original').textContent).toBe('100 CNY、10 USD');
+    const currencies = within(sheet).getByText('原幣金額').parentElement;
+    expect(categories.nextElementSibling).toBe(currencies);
+    expect([...currencies.querySelectorAll('.expense-summary-currency')].map(row =>
+      [...row.children].map(item => item.textContent)
+    )).toEqual([['CNY', '100'], ['USD', '10']]);
+    expect(screen.queryByRole('dialog', { name: '新增記帳' })).toBeNull();
+    fireEvent.keyDown(sheet, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(summary);
+    expect(list.scrollTop).toBe(560);
+    fireEvent.click(summary);
+    fireEvent.click(screen.getByRole('button', { name: '關閉花費統計' }));
+    expect(list.scrollTop).toBe(560);
+    fireEvent.click(tabs.getByRole('button', { name: '購物' }));
+    fireEvent.click(tabs.getByRole('button', { name: '記帳' }));
+    const restored = screen.getByText('午餐').closest('ul');
+    // jsdom 未套用手機媒體查詢，直接模擬列表的捲動樣式。
+    restored.style.overflowY = 'auto';
+    await waitFor(() => expect(restored.scrollTop).toBe(560));
   });
   it('各旅程預設顯示所有天數，手動篩選與新增日期互不干擾', async () => {
     const handlers = {};

@@ -6,7 +6,7 @@ import { apiFetch, authClient } from './authClient'
 import { getDefaultTripDay, getTripDayForDate, getTripDays, toLocalDateInputValue } from './dateUtils'
 // 💡 新增引入 socket.io-client
 import { io } from 'socket.io-client'
-import { Bed, Bookmark, Bot, CalendarDays, Camera, Car, Check, ChevronDown, ChevronRight, ChevronUp, CircleHelp, Clock3, Eye, GripVertical, Image as ImageIcon, Languages, Link, MapPin, Plane, ReceiptText, ShoppingBag, ShoppingCart, Sparkles, StickyNote, UserMinus, Users, Utensils, Wallet, X } from 'lucide-react'
+import { Bed, Bookmark, Bot, CalendarDays, Camera, Car, Check, ChevronDown, ChevronRight, ChevronUp, CircleHelp, Clock3, Ellipsis, Eye, GripVertical, Image as ImageIcon, Languages, Link, MapPin, Plane, ReceiptText, ShoppingBag, ShoppingCart, Sparkles, StickyNote, UserMinus, Users, Utensils, Wallet, X } from 'lucide-react'
 import { parseReceiptDescription, receiptTitle } from './receiptUtils'
 import './App.css'
 import TranslationPage from './TranslationPage'
@@ -72,14 +72,14 @@ function DayNavigation({ totalDays, selected, today, displayDate, onSelect }) {
   return <nav ref={stripRef} className="day-navigation" aria-label="快速跳轉日期">{Array.from({ length: totalDays }, (_, i) => i + 1).map(day => <button type="button" key={day} aria-current={selected === day ? 'date' : undefined} onClick={() => onSelect(day)}><span>Day {day} · {displayDate(day)}</span>{today === day && <small>今天</small>}</button>)}</nav>;
 }
 
-function AddSheet({ open, onClose, title, error, suspended, children }) {
+function AddSheet({ open, onClose, title, closeLabel = '關閉新增表單', error, suspended, children }) {
   const panelRef = useRef(null);
   useEffect(() => {
     if (!open) return undefined;
     const previous = document.activeElement;
     const overflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    panelRef.current?.focus();
+    panelRef.current?.focus({ preventScroll: true });
     return () => { document.body.style.overflow = overflow; if (previous?.isConnected) previous.focus({ preventScroll: true }); };
   }, [open]);
   const onKeyDown = event => {
@@ -94,7 +94,7 @@ function AddSheet({ open, onClose, title, error, suspended, children }) {
   return <div className={`add-sheet ${open ? 'is-open' : ''}`}>
     {open && <div className="add-sheet-backdrop" onClick={onClose} />}
     <div className="add-sheet-panel" ref={panelRef} tabIndex={open ? -1 : undefined} role={open ? 'dialog' : undefined} aria-modal={open ? 'true' : undefined} aria-label={open ? title : undefined} onKeyDown={onKeyDown}>
-      <div className="add-sheet-heading"><strong>{title}</strong><button type="button" aria-label="關閉新增表單" onClick={onClose}><X aria-hidden="true" /></button></div>
+      <div className="add-sheet-heading"><strong>{title}</strong><button type="button" aria-label={closeLabel} onClick={onClose}><X aria-hidden="true" /></button></div>
       {open && error && <div role="alert">{error}</div>}
       {children}
     </div>
@@ -239,6 +239,18 @@ function App() {
   const [isScanning, setIsScanning] = useState(false)
   const [expenseFilterDay, setExpenseFilterDay] = useState(-1);
   const [expenseSummaryExpanded, setExpenseSummaryExpanded] = useState(false);
+  const [mobileExpenses, setMobileExpenses] = useState(() => window.matchMedia?.('(max-width: 768px)').matches);
+
+  useEffect(() => {
+    const query = window.matchMedia?.('(max-width: 768px)');
+    if (!query?.addEventListener) return;
+    const onChange = event => {
+      setMobileExpenses(event.matches);
+      setExpenseSummaryExpanded(false);
+    };
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
   const [receiptModalData, setReceiptModalData] = useState(null);
   const [detailExpense, setDetailExpense] = useState(null);
   const [isReceiptModalForPreview, setIsReceiptModalForPreview] = useState(false);
@@ -262,6 +274,7 @@ function App() {
   const [dragActive, setDragActive] = useState(false);
   const dragActiveRef = useRef(false);
   const tabScrollPositions = useRef({ itinerary: 0, shopping: 0, expenses: 0 });
+  const expenseListRef = useRef(null);
   const headerRef = useRef(null);
   const pendingRef = useRef(new Map());
   const scanAbortRef = useRef(null);
@@ -331,6 +344,7 @@ function App() {
     setToast('');
     setBrowseDay(1);
     setAddSheetOpen(false);
+    setExpenseSummaryExpanded(false);
     lifecycleRef.current.trip++;
     lifecycleRef.current.scan++;
     subscriptionRef.current = null;
@@ -654,12 +668,19 @@ function App() {
   const changeTab = useCallback((nextTab) => {
     if (nextTab === activeTab) return;
     closeAddSheet();
-    tabScrollPositions.current[activeTab] = window.scrollY;
+    if (mobileExpenses) setExpenseSummaryExpanded(false);
+    tabScrollPositions.current[activeTab] = expenseListRef.current?.scrollTop || window.scrollY;
     setActiveTab(nextTab);
     requestAnimationFrame(() => {
-      if (!navigator.userAgent.includes('jsdom')) window.scrollTo({ top: tabScrollPositions.current[nextTab] || 0, behavior: 'auto' });
+      const top = tabScrollPositions.current[nextTab] || 0;
+      const list = expenseListRef.current;
+      if (list && getComputedStyle(list).overflowY === 'auto') {
+        list.scrollTop = top;
+      } else if (!navigator.userAgent.includes('jsdom')) {
+        window.scrollTo({ top, behavior: 'auto' });
+      }
     });
-  }, [activeTab, closeAddSheet]);
+  }, [activeTab, closeAddSheet, mobileExpenses]);
   const selectTrip = (trip) => {
     const defaultDay = getDefaultTripDay(trip.start_date, trip.end_date);
     invalidateTrip(); selectedTripRef.current = trip.id; setSocketState('offline'); setSyncStatus('等待即時同步連線'); setCurrentTrip(trip);
@@ -794,13 +815,26 @@ function App() {
   const onDragEnd = (result) => { if (!canEdit) return; const { source, destination } = result; if (!destination) return; const snapshot = capture(true); const sDay = parseInt(source.droppableId.split('-')[1]); const dDay = parseInt(destination.droppableId.split('-')[1]); const newItems = items.map(item => ({ ...item })); const sItems = newItems.filter(i => i.day_number === sDay).sort((a, b) => a.order_index - b.order_index); const [moved] = sItems.splice(source.index, 1); moved.day_number = dDay; const dItems = sDay === dDay ? sItems : newItems.filter(i => i.day_number === dDay).sort((a, b) => a.order_index - b.order_index); dItems.splice(destination.index, 0, moved); const payload = [...sItems.map((it, idx) => ({ id: it.id, order_index: idx, day_number: sDay })), ...dItems.map((it, idx) => ({ id: it.id, order_index: idx, day_number: dDay }))]; setItems(newItems.map(it => { const up = payload.find(p => p.id === it.id); return up ? { ...it, ...up } : it; })); fetch(`${API_BASE}/items/reorder`, { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify({ reordered_items: payload }) }).catch(guard(snapshot, () => setItems(items))); }
 
   const ITEM_CATEGORIES = [{ name: '景點', icon: <Camera aria-hidden="true" />, color: '#3182ce', bg: '#ebf8ff' }, { name: '食物', icon: <Utensils aria-hidden="true" />, color: '#c53030', bg: '#fff5f5' }, { name: '住宿', icon: <Bed aria-hidden="true" />, color: '#805ad5', bg: '#faf5ff' }, { name: '逛街', icon: <ShoppingBag aria-hidden="true" />, color: '#dd6b20', bg: '#fffff0' }, { name: '交通', icon: <Car aria-hidden="true" />, color: '#38a169', bg: '#e6fffa' }, { name: '其他', icon: <CircleHelp aria-hidden="true" />, color: '#718096', bg: '#f7fafc' }];
-  const EXPENSE_CATEGORIES = [{ name: '飲食', icon: <Utensils aria-hidden="true" /> }, { name: '交通', icon: <Car aria-hidden="true" /> }, { name: '購物', icon: <ShoppingBag aria-hidden="true" /> }, { name: '住宿', icon: <Bed aria-hidden="true" /> }, { name: '其他', icon: <CircleHelp aria-hidden="true" /> }];
+  const EXPENSE_CATEGORIES = [{ name: '飲食', icon: <Utensils aria-hidden="true" /> }, { name: '交通', icon: <Car aria-hidden="true" /> }, { name: '購物', icon: <ShoppingBag aria-hidden="true" /> }, { name: '住宿', icon: <Bed aria-hidden="true" /> }, { name: '其他', icon: <Ellipsis aria-hidden="true" /> }];
   const CURRENCY_OPTIONS = [{ code: 'JPY', label: 'JPY (日圓)' }, { code: 'CNY', label: 'CNY (人民幣)' }, { code: 'KRW', label: 'KRW (韓元)' }, { code: 'THB', label: 'THB (泰銖)' }, { code: 'USD', label: 'USD (美元)' }, { code: 'EUR', label: 'EUR (歐元)' }, { code: 'VND', label: 'VND (越南盾)' }, { code: 'TWD', label: 'TWD (台幣)' },];
   const receiptCurrency = receiptModalData?.currency || baseCurrency;
   const receiptSymbol = ['JPY', 'CNY'].includes(receiptCurrency) ? `${receiptCurrency} ¥` : `${receiptCurrency} `;
 
+  const addButton = canEdit && (
+    <button
+      type="button"
+      className={`add-fab ${activeTab}`}
+      aria-label={activeTab === 'itinerary' ? '新增行程' : activeTab === 'shopping' ? '新增購物項目' : '新增記帳'}
+      onClick={() => setAddSheetOpen(true)}
+    >＋</button>
+  );
+
   const filteredExpenses = (Array.isArray(expenses) ? (expenseFilterDay === -1 ? expenses : expenses.filter(exp => exp.day_number === expenseFilterDay)) : []).slice().sort((a, b) => a.day_number - b.day_number || Number(b.id) - Number(a.id));
   const totalTwdExpense = filteredExpenses.reduce((sum, exp) => sum + (Number(exp.twd_amount) || 0), 0);
+  const formattedExpenseTotal = totalTwdExpense.toLocaleString();
+  const expenseSummaryTitle = expenseFilterDay === -1 ? '旅程總花費'
+    : expenseFilterDay === 0 ? '事前預約花費' : `Day ${expenseFilterDay} 花費`;
+  const estimatedRates = filteredExpenses.some(exp => ['fallback', 'stale_cache'].includes(exp.rate_source));
   const tripTotalTwd = (Array.isArray(expenses) ? expenses : []).reduce((sum, exp) => sum + (Number(exp.twd_amount) || 0), 0);
   const getDailyTotalTwdExpense = (day) => { return Array.isArray(expenses) ? expenses.filter(e => e.day_number === day).reduce((sum, exp) => sum + (Number(exp.twd_amount) || 0), 0) : 0; };
 
@@ -818,6 +852,61 @@ function App() {
     acc[cat].twd += (Number(exp.twd_amount) || 0);
     return acc;
   }, {});
+
+  const showExpenseSummary = !['loading', 'error'].includes(loadStatus.expenses);
+  const expenseSummaryButton = showExpenseSummary && (
+    <button
+      type="button"
+      className="expense-summary-toggle"
+      aria-expanded={expenseSummaryExpanded}
+      aria-haspopup={mobileExpenses ? 'dialog' : undefined}
+      aria-controls="expense-summary-details"
+      onClick={() => setExpenseSummaryExpanded(value => !value)}
+    >
+      <span className="expense-summary-heading">
+        <strong>{expenseSummaryTitle}</strong>
+        <span className="expense-total" style={mobileExpenses ? { '--total-length': formattedExpenseTotal.length } : undefined}>
+          ≈ {formattedExpenseTotal} <small>TWD</small>
+        </span>
+        {!mobileExpenses && estimatedRates && <small>含估算匯率</small>}
+      </span>
+      {mobileExpenses || expenseSummaryExpanded ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
+    </button>
+  );
+  const expenseSummaryDetails = (
+    <div id="expense-summary-details" hidden={!expenseSummaryExpanded} className="expense-summary-details">
+      {expenseSummaryExpanded && <>
+        {mobileExpenses && <div className="expense-sheet-total">
+          ≈ {formattedExpenseTotal} TWD{estimatedRates && <small>含估算匯率</small>}
+        </div>}
+        {expenseFilterDay !== -1 && <div className="expense-trip-total">旅程總支出 ≈ {tripTotalTwd.toLocaleString()} TWD{expenses.some(exp => ['fallback', 'stale_cache'].includes(exp.rate_source)) ? '（含估算匯率）' : ''}</div>}
+        {!mobileExpenses && <div><strong>原始幣別</strong> {Object.keys(totalsByCurrency).length ? Object.entries(totalsByCurrency).map(([cur, amt]) => <span key={cur} className="expense-summary-currency">{amt.toLocaleString()} {cur}</span>) : <span>0 {baseCurrency}</span>}</div>}
+        {Object.keys(categoryTotals).length > 0 && <div className="expense-category-list" aria-label="消費分類統計">
+          {EXPENSE_CATEGORIES.map(cat => {
+            const totals = categoryTotals[cat.name];
+            if (!totals) return null;
+            const original = Object.entries(totals.currencies).map(([cur, amt]) => `${amt.toLocaleString()} ${cur}`).join('、');
+            return <div key={cat.name} className="expense-category-row">
+              <strong>{cat.icon} {cat.name}</strong>
+              {mobileExpenses ? <>
+                <strong className="expense-category-twd">≈ {totals.twd.toLocaleString()} TWD</strong>
+                <span className="expense-category-original">{original}</span>
+              </> : <span>{original} · ≈ {totals.twd.toLocaleString()} TWD</span>}
+            </div>;
+          })}
+        </div>}
+        {mobileExpenses && <div className="expense-currency-list">
+          <strong>原幣金額</strong>
+          {Object.entries(Object.keys(totalsByCurrency).length ? totalsByCurrency : { [baseCurrency]: 0 }).map(([cur, amt]) => (
+            <div key={cur} className="expense-summary-currency">
+              <span>{cur}</span>
+              <span>{amt.toLocaleString()}</span>
+            </div>
+          ))}
+        </div>}
+      </>}
+    </div>
+  );
 
   const getTabStyle = (tabName) => ({ padding: '8px 14px', backgroundColor: activeTab === tabName ? (tabName === 'itinerary' ? '#e6fffa' : tabName === 'shopping' ? '#ebf8ff' : '#fff5f5') : 'transparent', color: activeTab === tabName ? (tabName === 'itinerary' ? '#319795' : tabName === 'shopping' ? '#2b6cb0' : '#e53e3e') : '#718096', border: 'none', borderRadius: '20px', cursor: 'pointer', fontWeight: 600, outline: 'none', fontSize: '16px', transition: 'background 0.2s' });
 
@@ -1177,7 +1266,7 @@ function App() {
         </div>
       </div>
 
-      <div className="tab-page">
+      <div className={`tab-page ${activeTab === 'expenses' ? 'expense-page' : ''}`}>
         <div className="tab-page-content">
 
         {/* ================= 行程分頁 ================= */}
@@ -1276,28 +1365,10 @@ function App() {
 
         {/* ================= 記帳分頁 ================= */}
         {activeTab === 'expenses' && (
-          <div style={{ backgroundColor: '#ffffff', padding: '25px', borderRadius: '16px', boxShadow: '0 10px 30px rgba(0,0,0,0.05)', boxSizing: 'border-box' }}>
-            {loadStatus.expenses !== 'loading' && loadStatus.expenses !== 'error' && <section className="expense-summary">
-              <button type="button" className="expense-summary-toggle" aria-expanded={expenseSummaryExpanded} aria-controls="expense-summary-details" onClick={() => setExpenseSummaryExpanded(value => !value)}>
-                <span className="expense-summary-heading">
-                  <strong>目前總花費</strong>
-                  <span>≈ {totalTwdExpense.toLocaleString()} TWD</span>
-                  {filteredExpenses.some(exp => ['fallback', 'stale_cache'].includes(exp.rate_source)) && <small>含估算匯率</small>}
-                  {expenseFilterDay !== -1 && <small>旅程總支出 ≈ {tripTotalTwd.toLocaleString()} TWD{expenses.some(exp => ['fallback', 'stale_cache'].includes(exp.rate_source)) ? '（含估算匯率）' : ''}</small>}
-                </span>
-                {expenseSummaryExpanded ? <ChevronUp aria-hidden="true" /> : <ChevronDown aria-hidden="true" />}
-              </button>
-              <div id="expense-summary-details" hidden={!expenseSummaryExpanded} className="expense-summary-details">
-                {expenseSummaryExpanded && <>
-                <div><strong>原始幣別</strong> {Object.keys(totalsByCurrency).length ? Object.entries(totalsByCurrency).map(([cur, amt]) => <span key={cur} className="expense-summary-currency">{amt.toLocaleString()} {cur}</span>) : <span>0 {baseCurrency}</span>}</div>
-                {Object.keys(categoryTotals).length > 0 && <div className="expense-category-list" aria-label="消費分類統計">
-                  {EXPENSE_CATEGORIES.map(cat => categoryTotals[cat.name] && <div key={cat.name} className="expense-category-row">
-                    <strong>{cat.icon} {cat.name}</strong>
-                    <span>{Object.entries(categoryTotals[cat.name].currencies).map(([cur, amt]) => `${amt.toLocaleString()} ${cur}`).join('、')} · ≈ {categoryTotals[cat.name].twd.toLocaleString()} TWD</span>
-                  </div>)}
-                </div>}
-                </>}
-              </div>
+          <div className="expense-panel">
+            {!mobileExpenses && showExpenseSummary && <section className="expense-summary">
+              {expenseSummaryButton}
+              {expenseSummaryDetails}
             </section>}
 
             <AddSheet open={addSheetOpen} onClose={closeAddSheet} title="新增記帳" error={requestError} suspended={Boolean(receiptModalData)}><label className="expense-currency-select">預設幣別：
@@ -1334,9 +1405,9 @@ function App() {
               </>
             )}</AddSheet>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', padding: '0 5px' }}>
-              <h3 style={{ margin: 0, color: '#2d3748', fontSize: '1.1em', fontWeight: 600 }}><ReceiptText aria-hidden="true" /> 收據紀錄</h3>
-              <select aria-label="篩選記帳日期" value={expenseFilterDay} onChange={e => setExpenseFilterDay(Number(e.target.value))} style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e0', outline: 'none', backgroundColor: '#f8fafc', fontSize: '14px', fontWeight: 600, color: '#4a5568', cursor: 'pointer' }}>
+            <div className="expense-toolbar">
+              <h3><ReceiptText aria-hidden="true" /> 收據紀錄</h3>
+              <select aria-label="篩選記帳日期" value={expenseFilterDay} onChange={e => setExpenseFilterDay(Number(e.target.value))}>
                 <option value={-1}>顯示全部天數</option>
                 <option value={0}>事前預約 / 門票</option>
                 {Array.from({ length: totalDays }, (_, i) => i + 1).map(day => (<option key={day} value={day}>Day {day} ({getDisplayDate(currentTrip.start_date, day)})</option>))}
@@ -1345,12 +1416,14 @@ function App() {
 
             {loadStatus.expenses === 'loading' && <LoadingSkeleton kind="expenses" />}
             {loadStatus.expenses === 'error' && <div role="alert">無法載入收據。<button type="button" onClick={() => { setLoadStatus(previous => ({ ...previous, expenses: 'loading' })); fetchExpenses(currentTrip.id); }}>重試</button></div>}
-            <ul style={{ listStyle: 'none', padding: 0 }}>
+            <ul ref={expenseListRef} className="expense-list">
               {filteredExpenses.map((exp, index) => {
-                const details = parseReceiptDescription(exp.description).details;
-                const title = details?.store_name || details?.items.find(item => typeof item.name === 'string' && item.name.trim())?.name || receiptTitle(exp);
+                const parsed = parseReceiptDescription(exp.description);
+                const { details } = parsed;
+                const category = EXPENSE_CATEGORIES.find(c => c.name === exp.category);
+                const title = receiptTitle(exp, { compact: true, parsed });
                 return (
-                  <li key={exp.id} style={{ marginBottom: '10px' }}>
+                  <li key={exp.id}>
                     {expenseFilterDay === -1 && (index === 0 || filteredExpenses[index - 1].day_number !== exp.day_number) && <h4>{exp.day_number === 0 ? '事前預約 / 門票' : `Day ${exp.day_number} (${getDisplayDate(currentTrip.start_date, exp.day_number)})`}</h4>}
                     {editingExpenseId === exp.id ? (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', width: '100%', backgroundColor: '#f8fafc', padding: '15px', borderRadius: '12px', border: '1px solid #e2e8f0', boxSizing: 'border-box' }}>
@@ -1377,8 +1450,18 @@ function App() {
                         onClose={() => setOpenSwipeId(null)}
                       >
                         <button type="button" className="expense-row" onClick={() => { setRequestError(''); setDetailExpense(exp); }}>
-                          <span className="expense-icon">{EXPENSE_CATEGORIES.find(c => c.name === exp.category)?.icon || <CircleHelp aria-hidden="true" />}</span>
-                          <span className="expense-copy"><strong className="expense-title">{title}</strong><span className="expense-meta">{exp.category}{expenseFilterDay !== -1 && ` · ${exp.day_number === 0 ? '事前預約' : `Day ${exp.day_number}`}`}{details?.items.length > 0 && ` · ${details.items.length} 項明細`} {exp.image_url && <ImageIcon aria-label="附有照片" />}</span></span>
+                          <span className="expense-icon" role="img" aria-label={exp.category || '其他'}>
+                            {category?.icon || <Ellipsis aria-hidden="true" />}
+                          </span>
+                          <span className="expense-copy">
+                            <strong className="expense-title">{title}</strong>
+                            {(details?.items.length > 0 || exp.image_url) && (
+                              <span className="expense-meta">
+                                {details?.items.length > 0 && <span>{details.items.length} 項明細</span>}
+                                {exp.image_url && <ImageIcon aria-label="附有照片" />}
+                              </span>
+                            )}
+                          </span>
                           <span className="expense-amount"><strong>{Number(exp.amount).toLocaleString()} <small>{exp.currency || 'JPY'}</small></strong><span>≈ {exp.twd_amount != null ? Number(exp.twd_amount).toLocaleString() : '---'} TWD</span></span>
                           <ChevronRight className="expense-chevron" aria-hidden="true" />
                         </button>
@@ -1389,11 +1472,23 @@ function App() {
               })}
             </ul>
             {(loadStatus.expenses === 'success' || loadStatus.expenses === 'empty') && filteredExpenses.length === 0 && <div className="empty-state">尚無收據紀錄。{canEdit && <span className="empty-add-hint">點擊右下角＋新增記帳</span>}</div>}
+            {(mobileExpenses || canEdit) && <div className="expense-actions">
+              {mobileExpenses && expenseSummaryButton}
+              {addButton}
+            </div>}
+            {mobileExpenses && showExpenseSummary && <AddSheet
+              open={expenseSummaryExpanded}
+              onClose={() => setExpenseSummaryExpanded(false)}
+              title={expenseSummaryTitle}
+              closeLabel="關閉花費統計"
+            >
+              {expenseSummaryDetails}
+            </AddSheet>}
           </div>
         )}
         </div>
       </div>
-      {canEdit && <button type="button" className={`add-fab ${activeTab}`} aria-label={activeTab === 'itinerary' ? '新增行程' : activeTab === 'shopping' ? '新增購物項目' : '新增記帳'} onClick={() => setAddSheetOpen(true)}>＋</button>}
+      {activeTab !== 'expenses' && addButton}
       <div className="success-toast" role="status" aria-live="polite">{toast && <span>{toast}</span>}</div>
       <nav className="mobile-tabs" aria-label="行程頁面導覽">
         <button type="button" className={activeTab === 'itinerary' ? 'active itinerary' : ''} aria-current={activeTab === 'itinerary' ? 'page' : undefined} onClick={() => changeTab('itinerary')}><CalendarDays aria-hidden="true" /><span>行程</span></button>
