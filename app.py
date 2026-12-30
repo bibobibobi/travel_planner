@@ -3,6 +3,7 @@ import http.client
 import io
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -11,6 +12,7 @@ import struct
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Literal
@@ -22,6 +24,7 @@ from flask import Blueprint, Flask, current_app, jsonify, request, send_from_dir
 from flask_cors import CORS
 from flask_jwt_extended import (
     JWTManager,
+    get_jwt,
     get_jwt_identity,
     jwt_required,
     verify_jwt_in_request,
@@ -133,7 +136,16 @@ class ExchangeRate(float):
         result.source = source
         return result
 
-def get_twd_rate(base_currency):
+def network_deadline(seconds):
+    # HTTP clients time out per operation. The production worker can also
+    # interrupt a slow sequence of socket operations within one greenlet.
+    if current_app.config['SOCKETIO_ASYNC_MODE'] == 'gevent':
+        from gevent import Timeout
+        return Timeout(seconds, TimeoutError())
+    return nullcontext()
+
+
+def get_twd_rate(base_currency, *, deadline=None):
     supported = {'TWD', 'JPY', 'KRW', 'THB', 'USD', 'EUR', 'VND', 'CNY'}
     if base_currency not in supported:
         raise ValueError('unsupported_currency')
@@ -147,11 +159,16 @@ def get_twd_rate(base_currency):
     api_key = os.environ.get("FXRATES_API_KEY")
 
     try:
-        conn = http.client.HTTPSConnection("api.fxratesapi.com", timeout=5)
         url = f"/latest?api_key={api_key}&base={base_currency}&currencies=TWD&resolution=1h&amount=1&places=4&format=json"
-        conn.request("GET", url)
-        res = conn.getresponse()
-        data = res.read()
+        timeout = 5 if deadline is None else min(5, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError
+        limit = network_deadline(timeout) if deadline is not None else nullcontext()
+        with limit:
+            conn = http.client.HTTPSConnection("api.fxratesapi.com", timeout=timeout)
+            conn.request("GET", url)
+            res = conn.getresponse()
+            data = res.read()
         parsed = json.loads(data.decode("utf-8"))
 
         if parsed.get("success") and "rates" in parsed and "TWD" in parsed["rates"]:
@@ -681,9 +698,63 @@ qty 未標明時填 1。subtotal 為折扣及稅前小計，discount 為負數�
 
 
 # ====== 🤖 AI 掃描發票 API ======
+class GeminiRequest:
+    """One request budget and one retry policy for translation and receipts."""
+
+    timeout_seconds = 30
+    retry_delay = 0.25
+    minimum_retry_seconds = 5
+
+    def __init__(self, feature, *, started=None):
+        self.feature = feature
+        self.started = time.monotonic() if started is None else started
+        self.retries = 0
+
+    def log_event(self, code):
+        logger = current_app.logger.getChild('gemini')
+        log = logger.info if code == 200 else logger.warning
+        log(
+            'gemini feature=%s code=%s elapsed_ms=%d retries=%d',
+            self.feature, code, int((time.monotonic() - self.started) * 1000), self.retries,
+        )
+
+    def generate(self, key, *, model, contents, config):
+        deadline = self.started + self.timeout_seconds
+        remaining = deadline - time.monotonic()
+        if remaining < 0.001:
+            raise TimeoutError
+        for attempt in range(2):
+            options = genai_types.HttpOptions(
+                timeout=int(remaining * 1000),
+                retry_options=genai_types.HttpRetryOptions(attempts=1),
+                client_args={'follow_redirects': False},
+            )
+            try:
+                with network_deadline(remaining), genai.Client(api_key=key, http_options=options) as client:
+                    self.retries = attempt
+                    response = client.models.generate_content(model=model, contents=contents, config=config)
+                return response
+            except genai_errors.APIError as exc:
+                code = exc.code if type(exc.code) is int and 100 <= exc.code <= 599 else 'api_error'
+                self.log_event(code)
+                if attempt or code not in (502, 503) or exc.status not in (None, 'UNAVAILABLE'):
+                    raise
+                if deadline - time.monotonic() < self.retry_delay + self.minimum_retry_seconds:
+                    raise
+                time.sleep(self.retry_delay)
+                # A logout during backoff must prevent a second photo upload.
+                verify_jwt_in_request(locations=['headers'])
+                db.session.remove()
+                remaining = deadline - time.monotonic()
+                if remaining < self.minimum_retry_seconds:
+                    raise
+
+
 @api.route('/api/scan-receipt', methods=['POST'])
 @jwt_required()
 def scan_receipt():
+    ai = GeminiRequest('receipt')
+    db.session.remove()
     if 'receipt_image' not in request.files:
         return jsonify({'error': '沒有圖片'}), 400
     image_data = request.files['receipt_image'].stream.read(8 * 1024 * 1024 + 1)
@@ -701,22 +772,25 @@ def scan_receipt():
         return jsonify({'error': '圖片無效，請選擇有效的 JPEG、PNG 或 WebP 圖片。'}), 400
     api_key = os.environ.get('GEMINI_API_KEY', '').strip()
     if not api_key:
+        ai.log_event('configuration')
         return jsonify({'error': '尚未設定 AI 服務金鑰，請聯絡管理員。'}), 503
     try:
-        with genai.Client(api_key=api_key, http_options=genai_types.HttpOptions(timeout=30000)) as client:
-            response = client.models.generate_content(
-                model=os.environ.get('GEMINI_RECEIPT_MODEL', 'gemini-3.5-flash-lite'),
-                contents=[genai_types.Part.from_bytes(data=image_data, mime_type=mime)],
-                config=genai_types.GenerateContentConfig(
-                    system_instruction=RECEIPT_PROMPT,
-                    response_mime_type='application/json',
-                    response_json_schema=ReceiptResult.model_json_schema(),
-                ),
-            )
+        response = ai.generate(
+            api_key, model=os.environ.get('GEMINI_RECEIPT_MODEL', 'gemini-3.5-flash-lite'),
+            contents=[genai_types.Part.from_bytes(data=image_data, mime_type=mime)],
+            config=genai_types.GenerateContentConfig(
+                system_instruction=RECEIPT_PROMPT,
+                response_mime_type='application/json',
+                response_json_schema=ReceiptResult.model_json_schema(),
+            ),
+        )
         result = ReceiptResult.model_validate_json(response.text)
+        if not valid_auth_session(get_jwt()['sid'], get_jwt_identity()):
+            return jsonify({'error': '請重新登入。'}), 401
+        if ai.retries:
+            ai.log_event(200)
         return jsonify(result.model_dump()), 200
     except genai_errors.APIError as exc:
-        current_app.logger.warning('Gemini receipt API status: %s', exc.code)
         if exc.code == 429:
             return jsonify({'error': 'AI 服務額度不足或請求過多，請稍後再試。'}), 429
         if exc.code == 404:
@@ -725,10 +799,16 @@ def scan_receipt():
             return jsonify({'error': 'AI 服務金鑰或權限無效，請聯絡管理員。'}), 503
         return jsonify({'error': 'AI 服務暫時無法使用，請稍後再試。'}), 503
     except (httpx.TimeoutException, TimeoutError):
+        ai.log_event('timeout')
         return jsonify({'error': 'AI 辨識逾時，請稍後再試。'}), 504
-    except (httpx.RequestError, OSError):
+    except (httpx.HTTPError, OSError, GoogleAPIError):
+        ai.log_event('connection')
         return jsonify({'error': '無法連線至 AI 服務，請稍後再試。'}), 503
+    except RuntimeError:
+        ai.log_event('sdk_error')
+        return jsonify({'error': 'AI 服務暫時無法使用，請稍後再試。'}), 503
     except (ValidationError, ValueError, TypeError, AttributeError):
+        ai.log_event('invalid_result')
         return jsonify({'error': '無法可靠辨識收據，請換一張清晰照片或手動記帳。'}), 422
 
 
@@ -1101,7 +1181,7 @@ def translation_image(upload):
     return genai_types.Part.from_bytes(data=data, mime_type=mime)
 
 
-def menu_rates(menu):
+def menu_rates(menu, deadline):
     currencies = set()
     for section in menu.sections:
         for item in section.items:
@@ -1111,7 +1191,7 @@ def menu_rates(menu):
     rates = {}
     for currency in sorted(currencies):
         try:
-            rate = get_twd_rate(currency)
+            rate = get_twd_rate(currency, deadline=deadline)
             if math.isfinite(rate) and rate > 0:
                 rates[currency] = {'rate': float(rate), 'source': rate.source}
         except (ValueError, OSError, http.client.HTTPException, TypeError, AttributeError):
@@ -1123,7 +1203,7 @@ def translation_error(status, code, message, **details):
     return jsonify(error=message, code=code, **details), status
 
 
-def translation_result(output, mode, count):
+def translation_result(output, mode, count, deadline):
     if output.status == 'wrong_mode':
         suggested = 'menu' if mode == 'product' else 'product'
         return translation_error(422, 'wrong_mode', '照片可能屬於另一種模式，請確認後重試。', suggested_mode=suggested)
@@ -1146,7 +1226,7 @@ def translation_result(output, mode, count):
         rates = {}
         payload = output.model_dump()
     else:
-        rates = menu_rates(output.result)
+        rates = menu_rates(output.result, deadline)
         payload = response_data.model_dump()
         payload['result'] = output.result.model_dump()
         payload['result']['sections'] = [section for section in payload['result']['sections'] if section['items']]
@@ -1167,7 +1247,8 @@ def translation_result(output, mode, count):
     return response
 
 
-def translate_images(mode, parts, key, model):
+def translate_images(ai, parts, key, model):
+    mode = ai.feature
     schema, instruction = TRANSLATION_MODES[mode]
     prompt = TRANSLATION_PROMPT.format(field='sections' if mode == 'menu' else 'full_translation')
     if mode == 'menu' and model.startswith('gemini-3'):
@@ -1176,16 +1257,14 @@ def translate_images(mode, parts, key, model):
                 level=genai_types.PartMediaResolutionLevel.MEDIA_RESOLUTION_HIGH,
             )
     try:
-        options = genai_types.HttpOptions(timeout=30000, retry_options=genai_types.HttpRetryOptions(attempts=1))
-        with genai.Client(api_key=key, http_options=options) as client:
-            response = client.models.generate_content(
-                model=model, contents=parts,
-                config=genai_types.GenerateContentConfig(
-                    system_instruction=prompt + instruction,
-                    response_mime_type='application/json',
-                    response_json_schema=schema.model_json_schema(),
-                ),
-            )
+        response = ai.generate(
+            key, model=model, contents=parts,
+            config=genai_types.GenerateContentConfig(
+                system_instruction=prompt + instruction,
+                response_mime_type='application/json',
+                response_json_schema=schema.model_json_schema(),
+            ),
+        )
     except genai_errors.APIError as exc:
         if exc.code == 429:
             return translation_error(429, 'quota', 'AI 額度不足或請求過多，請稍後再試。')
@@ -1193,17 +1272,27 @@ def translate_images(mode, parts, key, model):
             return translation_error(504, 'timeout', '翻譯逾時，請稍後重試。')
         return translation_error(503, 'ai_unavailable', 'AI 翻譯暫時無法使用，請稍後重試。')
     except (httpx.TimeoutException, TimeoutError):
+        ai.log_event('timeout')
         return translation_error(504, 'timeout', '翻譯逾時，請稍後重試。')
     except (httpx.HTTPError, OSError, ValueError, GoogleAPIError):
+        ai.log_event('connection')
         return translation_error(503, 'connection', '無法連線至 AI 服務，請稍後重試。')
+    except (RuntimeError, TypeError, AttributeError):
+        ai.log_event('sdk_error')
+        return translation_error(503, 'ai_unavailable', 'AI 翻譯暫時無法使用，請稍後重試。')
     try:
-        return translation_result(schema.model_validate_json(response.text), mode, len(parts))
+        result = translation_result(schema.model_validate_json(response.text), mode, len(parts), time.monotonic() + 10)
+        if isinstance(result, tuple):
+            ai.log_event(result[0].json['code'])
+        return result
     except (ValueError, TypeError, AttributeError):
+        ai.log_event('invalid_result')
         return translation_error(422, 'invalid_result', '無法可靠辨識，請換一張清晰照片。')
 
 
 @api.post('/api/translate')
 def translate():
+    started = time.monotonic()
     try:
         _, claims = verify_jwt_in_request(locations=['headers'])
     except (JWTExtendedException, InvalidTokenError):
@@ -1221,10 +1310,12 @@ def translate():
             return translation_error(400, 'invalid_request', '請選擇商品或菜單，僅上傳照片。')
         if not 1 <= len(files) <= 3:
             return translation_error(400, 'image_count', '請提供 1 至 3 張照片。')
+        ai = GeminiRequest(mode, started=started)
         key = os.getenv('GEMINI_API_KEY', '').strip()
         model = os.getenv('GEMINI_TRANSLATION_MODEL', 'gemini-3.5-flash-lite').strip()
         rpm = str(current_app.config['TRANSLATION_RPM'])
         if not key or not model or not re.fullmatch(r'[1-9][0-9]{0,2}', rpm):
+            ai.log_event('configuration')
             return translation_error(503, 'configuration', '翻譯服務尚未設定完成，請聯絡管理員。')
         limit = current_app.extensions['translation_limit']
         if not limit.acquire(user, int(rpm)):
@@ -1234,9 +1325,11 @@ def translate():
                 parts = [translation_image(file) for file in files]
             except (OSError, ValueError, SyntaxError, struct.error, Image.DecompressionBombError):
                 return translation_error(400, 'invalid_image', '請選擇 2,000 萬像素內的 JPEG、PNG 或 WebP，HEIC 請先轉為 JPEG。')
-            result = translate_images(mode, parts, key, model)
+            result = translate_images(ai, parts, key, model)
             if not valid_auth_session(claims['sid'], user):
                 return translation_error(401, 'unauthorized', '請重新登入。')
+            if ai.retries and not isinstance(result, tuple):
+                ai.log_event(200)
             return result
         finally:
             limit.release(user)
@@ -1566,6 +1659,8 @@ def modify_shopping(item_id):
 def create_app(test_config=None):
     """Create an application instance with injectable settings for tests."""
     flask_app = Flask(__name__)
+    # Keep recovery events visible in production without enabling SDK or HTTP logs.
+    flask_app.logger.getChild('gemini').setLevel(logging.INFO)
     flask_app.extensions['translation_limit'] = TranslationLimit()
     flask_app.extensions['socket_auth_registry'] = {'lock': threading.RLock(), 'sids': {}}
     flask_app.config.from_mapping(

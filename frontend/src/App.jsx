@@ -789,18 +789,38 @@ function App() {
     scanAbortRef.current = controller; pendingRef.current.set('scan', marker);
     const snapshot = capture(true); const scan = ++lifecycleRef.current.scan;
     const valid = () => isCurrent(snapshot) && lifecycleRef.current.scan === scan;
-    setIsScanning(true);
-    try {
-      const compressed = await compressImage(file); if (!valid()) return;
+    let timer;
+    let timedOut = false;
+    const scanReceipt = async () => {
+      const compressed = await compressImage(file);
+      controller.signal.throwIfAborted();
+      if (!valid()) return;
       const formData = new FormData(); formData.append('receipt_image', compressed);
       const res = await fetch(`${API_BASE}/scan-receipt`, { method: 'POST', headers: getAuthHeaders(true), body: formData, signal: controller.signal });
-      const aiData = await res.json(); if (!valid()) return;
+      return res.json();
+    };
+    setIsScanning(true);
+    try {
+      // The shared login refresh and canvas encoding may outlive the fetch signal.
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          reject(controller.signal.reason);
+        }, 60000);
+      });
+      const aiData = await Promise.race([scanReceipt(), deadline]);
+      if (!valid()) return;
       let autoDayNumber = newExpense.day_number;
       if (aiData.date) { const receiptDate = new Date(`${aiData.date}T00:00:00`); const recognizedDay = getTripDayForDate(currentTrip.start_date, currentTrip.end_date, receiptDate); if (recognizedDay) autoDayNumber = recognizedDay; }
       setReceiptModalData({ ...aiData, receipt_image: file, autoDayNumber }); setIsReceiptModalForPreview(true);
     } catch (err) {
-      if (valid() && err.name !== 'AbortError') { const messages = { 400: '圖片無效或過大，請換一張照片。', 422: '無法辨識收據，請換一張清晰照片或手動記帳。', 429: 'AI 服務額度不足或請求過多，請稍後再試。', 503: 'AI 服務、模型或金鑰暫時無法使用，請聯絡管理員或稍後再試。', 504: 'AI 辨識逾時，請稍後再試。' }; alert(err.message === 'invalid_image' ? '圖片無效，請換一張照片。' : messages[err.status] || '無法連線或辨識收據，請稍後再試。'); }
+      if (valid() && (timedOut || err.name !== 'AbortError')) {
+        const messages = { 400: '圖片無效或過大，請換一張照片。', 422: '無法辨識收據，請換一張清晰照片或手動記帳。', 429: 'AI 服務額度不足或請求過多，請稍後再試。', 503: 'AI 服務、模型或金鑰暫時無法使用，請聯絡管理員或稍後再試。', 504: 'AI 辨識逾時，請稍後再試。' };
+        alert(err.message === 'invalid_image' ? '圖片無效，請換一張照片。' : messages[timedOut ? 504 : err.status] || '無法連線或辨識收據，請稍後再試。');
+      }
     } finally {
+      clearTimeout(timer);
       if (pendingRef.current.get('scan') === marker) pendingRef.current.delete('scan');
       if (scanAbortRef.current === controller) scanAbortRef.current = null;
       if (valid()) { setIsScanning(false); input.value = ''; }

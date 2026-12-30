@@ -257,7 +257,8 @@ def test_menu_prices_and_order(client, auth, gemini, monkeypatch, source):
     ]
     gemini.return_value.models.generate_content.return_value.text = menu_output(model_sections)
 
-    def rate(code):
+    def rate(code, *, deadline):
+        assert deadline > backend.time.monotonic()
         if code == "EUR":
             raise OSError()
         if code == "GBP":
@@ -304,7 +305,7 @@ def test_vertical_menu_keeps_each_column_and_repeated_dishes(client, auth, monke
 
     monkeypatch.setattr(httpx.Client, "send", send)
     monkeypatch.setattr(backend.genai, "Client", SDKClient)
-    monkeypatch.setattr(backend, "get_twd_rate", lambda _: backend.ExchangeRate(0.21, "cache"))
+    monkeypatch.setattr(backend, "get_twd_rate", lambda _, **kwargs: backend.ExchangeRate(0.21, "cache"))
     response = post(client, auth, [PNG, PNG], mode="menu")
     assert response.status_code == 200
     assert len(sent) == 1
@@ -607,6 +608,11 @@ def test_menu_rejects_invalid_page_order(client, auth, gemini, pages):
         (output(None, status="wrong_mode"), 422, "wrong_mode"),
         (output(None, status="unreadable"), 422, "unreadable"),
         (errors.ClientError(429, {"error": {"message": "secret"}}), 429, "quota"),
+        (errors.ClientError(400, {"error": {"message": "secret"}}), 503, "ai_unavailable"),
+        (errors.ClientError(401, {"error": {"message": "secret"}}), 503, "ai_unavailable"),
+        (errors.ServerError(504, {"error": {"message": "secret"}}), 504, "timeout"),
+        (errors.ServerError(503, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "secret"}}),
+         503, "ai_unavailable"),
         (
             errors.ClientError(403, {"error": {"message": "secret"}}),
             503,
@@ -619,6 +625,7 @@ def test_menu_rejects_invalid_page_order(client, auth, gemini, pages):
         ),
         (httpx.ReadTimeout("secret"), 504, "timeout"),
         (httpx.ConnectError("secret"), 503, "connection"),
+        (RuntimeError("secret"), 503, "ai_unavailable"),
     ],
 )
 def test_failures(client, auth, gemini, payload, status, code, caplog):
@@ -632,7 +639,80 @@ def test_failures(client, auth, gemini, payload, status, code, caplog):
     if code == "wrong_mode":
         assert response.json["suggested_mode"] == "menu"
     assert "secret" not in response.get_data(as_text=True) + caplog.text
+    assert "gemini feature=product" in caplog.text and "retries=0" in caplog.text
     generate.assert_called_once()
+
+
+@pytest.mark.parametrize(("mode", "status"), [("product", 503), ("menu", 502)])
+def test_translation_recovers_from_transient_unavailability(client, auth, gemini, monkeypatch, caplog, mode, status):
+    sleep = Mock()
+    monkeypatch.setattr(backend.time, "sleep", sleep)
+    generate = gemini.return_value.models.generate_content
+    if mode == "menu":
+        generate.return_value.text = menu_output([
+            {"original_name": None, "translated_name": None, "items": [dict(DISH, currency=None)]},
+        ])
+    generate.side_effect = [
+        errors.ServerError(status, {"error": {"status": "UNAVAILABLE", "message": "secret"}}),
+        generate.return_value,
+    ]
+    response = post(client, auth, mode=mode)
+    assert response.status_code == 200
+    assert generate.call_count == 2
+    sleep.assert_called_once_with(0.25)
+    assert f"gemini feature={mode} code={status} elapsed_ms=" in caplog.text
+    assert f"gemini feature={mode} code=200 elapsed_ms=" in caplog.text and "retries=1" in caplog.text
+    assert [record.levelname for record in caplog.records if record.name.endswith(".gemini")] == ["WARNING", "INFO"]
+    assert "test-gemini-api-key" not in caplog.text
+    assert "secret" not in caplog.text
+    assert all(call.kwargs["http_options"].retry_options.attempts == 1 for call in gemini.call_args_list)
+
+
+def test_translation_retry_respects_shared_deadline(app, gemini, monkeypatch, caplog):
+    monkeypatch.setattr(backend, "verify_jwt_in_request", Mock())
+    clock = Mock()
+    clock.monotonic.side_effect = [100, 101, 110, 110, 110.25, 113, 113]
+    monkeypatch.setattr(backend, "time", clock)
+    generate = gemini.return_value.models.generate_content
+    generate.side_effect = errors.ServerError(503, {"error": {"message": "secret"}})
+    with app.app_context():
+        ai = backend.GeminiRequest("product")
+        with pytest.raises(errors.ServerError):
+            ai.generate("secret", model="test", contents=[], config=None)
+    assert [call.kwargs["http_options"].timeout for call in gemini.call_args_list] == [29000, 19750]
+    assert "elapsed_ms=13000 retries=1" in caplog.text
+    assert "secret" not in caplog.text
+
+
+@pytest.mark.parametrize("times, waits", [
+    ([100, 101, 126, 126], 0),
+    ([100, 101, 124.7, 124.7, 125.35], 1),
+])
+def test_translation_does_not_retry_with_insufficient_time(app, gemini, monkeypatch, times, waits):
+    monkeypatch.setattr(backend, "verify_jwt_in_request", Mock())
+    clock = Mock()
+    clock.monotonic.side_effect = times
+    monkeypatch.setattr(backend, "time", clock)
+    generate = gemini.return_value.models.generate_content
+    generate.side_effect = errors.ServerError(503, {"error": {"message": "secret"}})
+    with app.app_context():
+        ai = backend.GeminiRequest("product")
+        with pytest.raises(errors.ServerError):
+            ai.generate("secret", model="test", contents=[], config=None)
+    generate.assert_called_once()
+    assert clock.sleep.call_count == waits
+
+
+def test_retry_keeps_single_flight_and_counts_one_operation(client, app, auth, gemini, monkeypatch):
+    responses = []
+    monkeypatch.setattr(backend.time, "sleep", lambda _: responses.append(post(client, auth)))
+    generate = gemini.return_value.models.generate_content
+    generate.side_effect = [errors.ServerError(503, {"error": {}}), generate.return_value]
+    assert post(client, auth).status_code == 200
+    assert [response.status_code for response in responses] == [429]
+    assert generate.call_count == 2
+    limit = app.extensions["translation_limit"]
+    assert len(limit.history["1"]) == 1 and not limit.active
 
 
 def test_no_key(client, auth, gemini, monkeypatch):
@@ -656,15 +736,21 @@ def test_throttle_and_cleanup(client, app, auth, gemini):
     gemini.return_value.models.generate_content.assert_called_once()
 
 
-def test_revocation_during_translation(client, auth, gemini):
+@pytest.mark.parametrize("transient", [False, True])
+def test_revocation_during_translation(client, auth, gemini, monkeypatch, transient):
+    monkeypatch.setattr(backend.time, "sleep", Mock())
+
     def revoke(**_kwargs):
         backend.AuthSession.query.update({"revoked_at": 1})
         backend.db.session.commit()
+        if transient:
+            raise errors.ServerError(503, {"error": {"message": "secret"}})
         return Mock(text=output())
 
     gemini.return_value.models.generate_content.side_effect = revoke
     response = post(client, auth)
     assert response.status_code == 401 and "result" not in response.json
+    gemini.return_value.models.generate_content.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -692,23 +778,37 @@ def test_euro_price_formats(text, amount, expected):
     assert parsed.price_amount == expected and parsed.price_text == text
 
 
-@pytest.mark.parametrize("status", [200, 429])
-def test_sdk_sends_one_structured_request(client, auth, monkeypatch, status):
+@pytest.mark.parametrize("mode", ["product", "menu"])
+@pytest.mark.parametrize("status, expected, count", [
+    (200, 200, 1), (429, 429, 1), (503, 503, 2), (504, 504, 1), (307, 503, 1),
+])
+def test_sdk_sends_only_expected_structured_requests(client, auth, monkeypatch, caplog, mode, status, expected, count):
     # Exercise real SDK serialization and retry behavior with a local transport.
     sent = []
 
-    def send(_self, request, **_kwargs):
+    def send(request):
         sent.append(json.loads(request.content))
-        body = {"error": {"message": "quota"}}
+        body = {"error": {"message": "secret"}}
         if status == 200:
-            body = {"candidates": [{"content": {"parts": [{"text": output()}]}}]}
-        return httpx.Response(status, json=body, request=request)
+            result = output() if mode == "product" else menu_output([
+                {"original_name": None, "translated_name": None, "items": [dict(DISH, currency=None)]},
+            ])
+            body = {"candidates": [{"content": {"parts": [{"text": result}]}}]}
+        return httpx.Response(status, json=body, headers={"Location": "https://example.invalid/"})
 
-    monkeypatch.setattr(httpx.Client, "send", send)
-    monkeypatch.setattr(backend.genai, "Client", SDKClient)
-    response = post(client, auth, [PNG] * 3)
-    assert response.status_code == status
-    assert len(sent) == 1
+    def local_client(*, api_key, http_options):
+        http_options.client_args["transport"] = httpx.MockTransport(send)
+        return SDKClient(api_key=api_key, http_options=http_options)
+
+    monkeypatch.setattr(backend.genai, "Client", local_client)
+    monkeypatch.setattr(backend.time, "sleep", Mock())
+    response = post(client, auth, [PNG] * 3, mode=mode)
+    assert response.status_code == expected
+    assert len(sent) == count
+    assert "secret" not in caplog.text and "test-gemini-api-key" not in caplog.text
+    if status != 200:
+        assert f"gemini feature={mode} code={status} elapsed_ms=" in caplog.text
+        assert f"retries={count - 1}" in caplog.text
     payload = sent[0]
     assert "tools" not in payload and len(payload["contents"]) == 1
     assert len(payload["contents"][0]["parts"]) == 3
