@@ -6,7 +6,6 @@ import {
 import './TranslationPage.css'
 
 const modes = { product: '商品', menu: '菜單' }
-const rateSources = { live: '即時', cache: '快取', stale_cache: '舊快取', fallback: '備用' }
 
 function PhotoPicker({ label, children, camera, multiple, disabled, onPick }) {
   return <label className="tr-picker">
@@ -95,7 +94,7 @@ function Price({ item, rates }) {
   const twd = currency !== 'TWD' && amount != null && info?.rate > 0 ? Number(amount) * info.rate : null
   return <span className="tr-price">
     <strong>{original} {currency && !original.includes(currency) && currency}</strong>
-    {Number.isFinite(twd) && <small>約 NT${twd.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}（{rateSources[info.source]}）</small>}
+    {Number.isFinite(twd) && <small>約 NT${twd.toLocaleString('zh-TW', { maximumFractionDigits: 2 })}</small>}
   </span>
 }
 
@@ -198,6 +197,9 @@ function Results({ data }) {
     <p aria-live="polite">{feedback}</p>
     <div className="tr-notice">
       {warnings.map((note, i) => <p key={i}><strong>{note}</strong></p>)}
+      {data.type === 'menu' && Object.values(data.exchange_rates ?? {}).some(rate =>
+        ['stale_cache', 'fallback'].includes(rate.source)
+      ) && <p>部分台幣金額使用估算匯率，可能與實際付款金額不同。</p>}
       <p>AI 可能誤讀，未標示不代表不含過敏原。請核對{data.type === 'menu' ? '菜單或詢問店家' : '原包裝'}。</p>
     </div>
     {data.type === 'product' ? <Product item={result} /> : <Menu sections={result.sections} rates={data.exchange_rates} />}

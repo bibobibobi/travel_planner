@@ -151,14 +151,24 @@ describe('登入初始化', () => {
     expect(screen.getByPlaceholderText('金額 (JPY)').value).toBe('99');
     context.mockRestore(); toBlob.mockRestore();
   });
-  it('切換旅程會取消掃描，遲到結果與掃描失敗都不覆蓋新草稿', async () => {
+  it.each(['服務失敗', '瀏覽器逾時', '登入更新逾時', '壓縮逾時'])('切換旅程會取消掃描，遲到結果與%s都不覆蓋新草稿', async failure => {
     const trips = [1, 2].map(id => ({ id, title: `隔離旅程${id}`, start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' }));
     const pending = deferred(); let signal; let scans = 0;
+    const refresh = deferred();
     fetch.mockImplementation(async (url, options = {}) => {
       if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' });
+      if (url.endsWith('/api/auth/refresh') && scans === 2 && failure === '登入更新逾時') return refresh.promise;
       if (url.endsWith('/api/auth/refresh')) return reply(200, { access_token: 'valid' });
       if (url.endsWith('/api/trips')) return reply(200, trips);
-      if (url.endsWith('/api/scan-receipt')) { scans++; if (scans === 1) { signal = options.signal; return pending.promise; } return reply(503); }
+      if (url.endsWith('/api/scan-receipt')) {
+        scans++;
+        if (scans === 1) { signal = options.signal; return pending.promise; }
+        if (failure === '登入更新逾時') return reply(401);
+        if (failure === '瀏覽器逾時') {
+          return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
+        }
+        return reply(503);
+      }
       return reply(200, []);
     });
     vi.stubGlobal('FileReader', class { readAsDataURL() { queueMicrotask(() => this.onload({ target: { result: 'data:image/png;base64,AA==' } })); } });
@@ -178,7 +188,24 @@ describe('登入初始化', () => {
     await act(async () => pending.resolve(reply(200, { amount: '12', receipt_details: { store_name: '舊旅程' } })));
     expect(screen.queryByText('舊旅程')).toBeNull();
     expect(screen.getByPlaceholderText('金額 (JPY)').value).toBe('70');
+    const timer = vi.spyOn(globalThis, 'setTimeout');
+    if (failure === '壓縮逾時') toBlob.mockImplementationOnce(() => {});
     fireEvent.change(document.querySelector('input[type="file"][capture]'), { target: { files: [new File(['image'], 'receipt.png', { type: 'image/png' })] } });
+    if (failure !== '服務失敗') {
+      await waitFor(() => expect(scans).toBe(failure === '壓縮逾時' ? 1 : 2));
+      if (failure === '登入更新逾時') {
+        await waitFor(() => expect(fetch.mock.calls.filter(([url]) => url.endsWith('/api/auth/refresh'))).toHaveLength(2));
+      }
+      const [expire] = timer.mock.calls.find(([, delay]) => delay === 60000);
+      await act(async () => expire());
+      expect(alert).toHaveBeenCalledWith('AI 辨識逾時，請稍後再試。');
+      if (failure === '登入更新逾時') await act(async () => refresh.resolve(reply(200, { access_token: 'valid' })));
+      if (failure === '壓縮逾時') {
+        await act(async () => toBlob.mock.calls.at(-1)[0](new Blob(['image'], { type: 'image/jpeg' })));
+      }
+      expect(scans).toBe(failure === '壓縮逾時' ? 1 : 2);
+    }
+    timer.mockRestore();
     await waitFor(() => expect(alert).toHaveBeenCalled());
     expect(screen.getByPlaceholderText('金額 (JPY)').value).toBe('70');
     expect(screen.queryByText('辨識完成，請確認資料')).toBeNull();

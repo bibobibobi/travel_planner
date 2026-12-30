@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -98,7 +99,33 @@ def test_receipt_scan_rejects_a_missing_image_after_authentication(client):
     assert response.get_json() == {"error": "沒有圖片"}
 
 
-def test_receipt_scan_returns_the_mocked_gemini_result(client, monkeypatch):
+def test_menu_rate_deadline_preserves_cache_and_fallback(monkeypatch):
+    monkeypatch.setattr(app_module, "rate_cache", {"JPY": {"rate": 0.22, "timestamp": 0}})
+    connect = Mock(side_effect=AssertionError("expired budget"))
+    monkeypatch.setattr(app_module.http.client, "HTTPSConnection", connect)
+    assert app_module.get_twd_rate("JPY", deadline=0).source == "stale_cache"
+    assert app_module.get_twd_rate("USD", deadline=0).source == "fallback"
+    connect.assert_not_called()
+
+
+def test_menu_rate_budget_is_shared_across_currencies(app, monkeypatch):
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 5, 10]
+    monkeypatch.setattr(app_module, 'time', clock)
+    monkeypatch.setattr(app_module, 'rate_cache', {})
+    connect = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(app_module.http.client, 'HTTPSConnection', connect)
+    with app.app_context():
+        for currency in ('JPY', 'USD', 'EUR'):
+            assert app_module.get_twd_rate(currency, deadline=10).source == 'fallback'
+    assert connect.call_count == 2
+
+
+@pytest.mark.parametrize('transient', [False, True])
+def test_receipt_scan_returns_the_mocked_gemini_result(client, monkeypatch, caplog, transient):
+    calls = []
+    sleep = Mock()
+    monkeypatch.setattr(app_module.time, 'sleep', sleep)
     expected_result = {
         "amount": "120.50",
         "category": "飲食",
@@ -112,6 +139,9 @@ def test_receipt_scan_returns_the_mocked_gemini_result(client, monkeypatch):
 
     class FakeModel:
         def generate_content(self, *, model, contents, config):
+            calls.append(model)
+            if transient and len(calls) == 1:
+                raise errors.ServerError(503, {'error': {'message': 'secret'}})
             assert model == 'gemini-3.5-flash-lite'
             assert contents[0].inline_data.mime_type == 'image/png'
             assert config.response_mime_type == "application/json"
@@ -120,7 +150,8 @@ def test_receipt_scan_returns_the_mocked_gemini_result(client, monkeypatch):
 
     class FakeClient:
         def __init__(self, **kwargs):
-            assert kwargs['http_options'].timeout == 30000
+            assert 0 < kwargs['http_options'].timeout <= 30000
+            assert kwargs['http_options'].retry_options.attempts == 1
             self.models = FakeModel()
         def __enter__(self): return self
         def __exit__(self, *_args): pass
@@ -137,6 +168,42 @@ def test_receipt_scan_returns_the_mocked_gemini_result(client, monkeypatch):
 
     assert response.status_code == 200
     assert response.get_json() == expected_result
+    assert len(calls) == 1 + transient
+    assert sleep.call_count == int(transient)
+    if transient:
+        assert 'gemini feature=receipt code=503 elapsed_ms=' in caplog.text
+        assert 'gemini feature=receipt code=200 elapsed_ms=' in caplog.text and 'retries=1' in caplog.text
+    assert 'secret' not in caplog.text
+
+
+@pytest.mark.parametrize('revoke_on', [1, 2])
+def test_receipt_revocation_prevents_retry_or_returning_data(client, monkeypatch, revoke_on):
+    headers = register_and_login(client)
+    calls = []
+
+    def generate(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == revoke_on:
+            app_module.AuthSession.query.update({'revoked_at': 1})
+            app_module.db.session.commit()
+        if len(calls) == 1:
+            raise errors.ServerError(503, {'error': {'status': 'UNAVAILABLE'}})
+        return Mock(text=json.dumps({'amount': '12', 'category': '飲食', 'date': '', 'receipt_details':
+                                     {'store_name': 'private', 'items': [], 'subtotal': 12,
+                                      'discount': 0, 'total': 12}}))
+
+    sdk = Mock()
+    sdk.return_value.__enter__ = Mock(return_value=sdk.return_value)
+    sdk.return_value.__exit__ = Mock(return_value=False)
+    sdk.return_value.models.generate_content.side_effect = generate
+    monkeypatch.setattr(app_module.genai, 'Client', sdk)
+    monkeypatch.setattr(app_module.time, 'sleep', Mock())
+    image = io.BytesIO()
+    Image.new('RGB', (2, 2), 'white').save(image, format='PNG')
+    image.seek(0)
+    response = client.post('/api/scan-receipt', headers=headers, data={'receipt_image': (image, 'receipt.png')})
+    assert response.status_code == 401 and 'private' not in response.get_data(as_text=True)
+    assert len(calls) == revoke_on
 
 
 @pytest.mark.parametrize(('payload', 'status'), [
@@ -149,13 +216,21 @@ def test_receipt_scan_returns_the_mocked_gemini_result(client, monkeypatch):
     (json.dumps({'amount': '12', 'category': '飲食', 'date': '', 'receipt_details':
                  {'store_name': '', 'items': [], 'subtotal': 12, 'discount': 0, 'total': 12}}), 200),
     (errors.ClientError(429, {'error': {'message': 'secret'}}), 429),
+    (errors.ClientError(400, {'error': {'message': 'secret'}}), 503),
+    (errors.ClientError(401, {'error': {'message': 'secret'}}), 503),
+    (errors.ClientError(403, {'error': {'message': 'secret'}}), 503),
     (errors.ClientError(404, {'error': {'message': 'secret'}}), 503),
+    (errors.ServerError(503, {'error': {'message': 'secret'}}), 503),
     (httpx.ReadTimeout('secret'), 504),
     (httpx.ConnectError('secret'), 503),
+    (RuntimeError('secret'), 503),
 ])
-def test_receipt_scan_handles_invalid_results_and_service_failures(client, monkeypatch, payload, status):
+def test_receipt_scan_handles_invalid_results_and_service_failures(client, monkeypatch, payload, status, caplog):
+    generate = Mock()
+    monkeypatch.setattr(app_module.time, 'sleep', Mock())
     class FakeModels:
         def generate_content(self, **_kwargs):
+            generate()
             if isinstance(payload, Exception):
                 raise payload
             return type('Response', (), {'text': payload})()
@@ -170,7 +245,11 @@ def test_receipt_scan_handles_invalid_results_and_service_failures(client, monke
     response = client.post('/api/scan-receipt', headers=register_and_login(client),
                            data={'receipt_image': (image, 'receipt.png')})
     assert response.status_code == status
-    assert 'secret' not in response.get_data(as_text=True)
+    assert 'secret' not in response.get_data(as_text=True) + caplog.text
+    retries = int(isinstance(payload, errors.ServerError))
+    assert generate.call_count == 1 + retries
+    if status != 200:
+        assert 'gemini feature=receipt' in caplog.text and f'retries={retries}' in caplog.text
 
 
 def test_receipt_scan_rejects_invalid_image_and_missing_key(client, monkeypatch):

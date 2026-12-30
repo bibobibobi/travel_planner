@@ -230,9 +230,28 @@ it('圖片數量與 HEIC 提示，模式錯誤經確認才重新送出，保留�
   expect(translate.mock.calls[1][0].body.get('mode')).toBe('menu')
   expect(screen.getByText(/¥800/)).toBeTruthy()
   expect(screen.getByText(/900–950/)).toBeTruthy()
-  expect(screen.getAllByText(/約 NT\$176（快取）/)).toHaveLength(1)
+  expect(screen.getAllByText('約 NT$176')).toHaveLength(1)
   expect(screen.getByText('AI 推測過敏原').parentNode.textContent).toContain('蛋')
   expect(screen.getByText('標示過敏原').parentNode.textContent).toContain('蕎麥')
+})
+
+it.each([['live', 0], ['cache', 0], ['stale_cache', 1], ['fallback', 1]])('菜單 %s 匯率只在結果區提示估算風險', async (source, notices) => {
+  await start()
+  click('菜單')
+  pick()
+  const section = menu.result.sections[0]
+  const dish = section.items[0]
+  const items = [dish, { ...dish, currency: 'USD', price_text: '$2', price_amount: '2', options: [] }]
+  translate.mockResolvedValueOnce(reply(200, {
+    ...menu, result: { sections: [{ ...section, items }] },
+    exchange_rates: { JPY: { rate: 0.22123, source }, USD: { rate: 32.5, source } },
+  }))
+  click('開始翻譯')
+  await screen.findByText('約 NT$176.98')
+  expect(screen.getByText('約 NT$65')).toBeTruthy()
+  expect(screen.getByText(/\$2 USD/)).toBeTruthy()
+  expect(screen.queryByText(/即時|快取|備用/)).toBeNull()
+  expect(screen.queryAllByText(/估算匯率/)).toHaveLength(notices)
 })
 
 it.each(['菜色及標示', '只有附註'])('菜單%s的文字對照和複製沿用同一份譯文', async type => {
