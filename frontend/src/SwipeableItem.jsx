@@ -1,13 +1,14 @@
 import { useState, useRef, useEffect, useLayoutEffect } from 'react';
 import { LogOut, Pencil, Trash2 } from 'lucide-react';
 
-export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isOpen, onOpen, onClose, showEdit = true, deleteLabel = '刪除' }) {
+export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isOpen, onOpen, onClose, showEdit = true, deleteLabel = '刪除', suspendSwipe = false, itinerary = false }) {
     const [translateX, setTranslateX] = useState(0);
     const [isDragging, setIsDragging] = useState(false);
     const startXRef = useRef(0);
     const startYRef = useRef(0);
     const trackingRef = useRef(false);
     const currentTranslateXRef = useRef(0);
+    const latestXRef = useRef(0);
     const actionsRef = useRef(null);
     const foregroundRef = useRef(null);
     const actionsOpen = Boolean(isOpen && canEdit);
@@ -43,46 +44,72 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
         }
     }, [isOpen, isDragging, canEdit]);
 
+    useLayoutEffect(() => {
+        if (!suspendSwipe && canEdit) return;
+        trackingRef.current = false;
+        wasDraggedRef.current = suspendSwipe;
+        // DnD has taken ownership from the swipe recognizer.
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        setIsDragging(false);
+        setTranslateX(0);
+    }, [suspendSwipe, canEdit]);
+
     const handleStart = (clientX, clientY = 0) => {
+        if (suspendSwipe) return;
         trackingRef.current = true;
         startXRef.current = clientX;
         startYRef.current = clientY;
         currentTranslateXRef.current = translateX;
+        latestXRef.current = translateX;
         if (canEdit) setIsDragging(true);
         wasDraggedRef.current = false; // 每次開始動作時，先重置拖曳狀態
     };
 
+    const cancelSwipe = () => {
+        trackingRef.current = false;
+        wasDraggedRef.current = true;
+        setIsDragging(false);
+        setTranslateX(currentTranslateXRef.current);
+    };
+
     const handleMove = (clientX, clientY = 0) => {
-        if (!trackingRef.current) return;
+        if (suspendSwipe || !trackingRef.current) return;
         const diff = clientX - startXRef.current;
+        const vertical = Math.abs(clientY - startYRef.current);
+        if (vertical > 5 && vertical > Math.abs(diff)) {
+            cancelSwipe();
+            return;
+        }
 
         // 如果移動距離大於 5 像素，就認定這是一次拖曳滑動，而不是點擊
         if (Math.abs(diff) > 5 || Math.abs(clientY - startYRef.current) > 5) {
             wasDraggedRef.current = true;
         }
 
-        if (!canEdit || !isDragging) return;
+        if (!canEdit) return;
 
         let newX = currentTranslateXRef.current + diff;
         if (newX < MAX_SWIPE - 20) newX = MAX_SWIPE - 20;
         if (newX > 0) newX = 0;
+        latestXRef.current = newX;
         setTranslateX(newX);
     };
 
     const handleEnd = () => {
+        if (!trackingRef.current || suspendSwipe) return;
         trackingRef.current = false;
-        if (!canEdit || !isDragging) return;
+        if (!canEdit) return;
         setIsDragging(false);
 
         if (currentTranslateXRef.current === 0) {
-            if (translateX < -30) {
+            if (latestXRef.current < -30) {
                 setTranslateX(MAX_SWIPE);
                 if (onOpen) onOpen();
             } else {
                 setTranslateX(0);
             }
         } else {
-            if (translateX > MAX_SWIPE + 30) {
+            if (latestXRef.current > MAX_SWIPE + 30) {
                 setTranslateX(0);
                 if (onClose) onClose();
             } else {
@@ -124,8 +151,8 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
             overflow: 'hidden',
             width: '100%',
             borderRadius: '10px',
-            marginBottom: '10px',
-            boxShadow: '0 2px 4px rgba(0,0,0,0.05)',
+            marginBottom: itinerary ? '0' : '10px',
+            boxShadow: itinerary ? 'none' : '0 2px 4px rgba(0,0,0,0.05)',
         },
         backgroundLayer: {
             position: 'absolute',
@@ -147,6 +174,7 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
             transition: isDragging ? 'none' : 'transform 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275)',
             transform: `translateX(${translateX}px)`,
             userSelect: 'none',
+            borderRadius: itinerary ? '10px' : undefined,
             width: '100%',
             boxSizing: 'border-box',
         }
@@ -167,7 +195,7 @@ export default function SwipeableItem({ children, onEdit, onDelete, canEdit, isO
                 onTouchStart={onTouchStart}
                 onTouchMove={onTouchMove}
                 onTouchEnd={onTouchEnd}
-                onTouchCancel={() => { trackingRef.current = false; setIsDragging(false); setTranslateX(currentTranslateXRef.current); }}
+                onTouchCancel={() => { if (trackingRef.current && !suspendSwipe) cancelSwipe(); }}
                 onMouseDown={onMouseDown}
                 onMouseMove={onMouseMove}
                 onMouseUp={onMouseUp}

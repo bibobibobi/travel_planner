@@ -8,14 +8,18 @@ import math
 import os
 import re
 import secrets
+import socket
+import ssl
 import struct
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
-from typing import Literal
+from typing import ClassVar, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -236,6 +240,8 @@ class TripInvitation(db.Model):
 
 class ItineraryItem(db.Model):
     __tablename__ = 'item'
+    # A legacy URL-only callback must never target a replacement row.
+    __table_args__: ClassVar = {'sqlite_autoincrement': True}
     id = db.Column(db.Integer, primary_key=True)
     trip_id = db.Column(db.Integer, db.ForeignKey('trip.id'), nullable=False)
     day_number = db.Column(db.Integer, nullable=False)
@@ -244,6 +250,7 @@ class ItineraryItem(db.Model):
     start_time = db.Column(db.String(10), nullable=True)
     memo = db.Column(db.Text, nullable=True)
     map_url = db.Column(db.Text, nullable=True)
+    pending_map_token = db.Column(db.String(32), nullable=True)
     category = db.Column(db.String(50), default='景點')
 
 class Expense(db.Model):
@@ -1440,6 +1447,141 @@ def has_trip_access(trip_id, user_id, require_editor=False):
     return not require_editor or share_record.role == 'editor'
 
 
+MAP_SHORT_PATHS = {'maps.app.goo.gl': r'/[A-Za-z0-9_-]+/?', 'goo.gl': r'/maps/[A-Za-z0-9_-]+/?'}
+MAP_HOSTS = {'google.com', 'www.google.com', 'maps.google.com', 'www.google.com.tw', 'www.google.co.jp'}
+map_slots = threading.BoundedSemaphore(4)
+map_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="map-resolver")
+
+
+def map_target(url):
+    if not isinstance(url, str) or len(url) > 4096 or re.search(r'[\x00-\x20\\\x7f]', url):
+        raise ValueError
+    parts = urlsplit(url)
+    if parts.scheme != 'https' or parts.netloc.lower() != parts.hostname:
+        raise ValueError
+    if parts.hostname in MAP_SHORT_PATHS and re.fullmatch(MAP_SHORT_PATHS[parts.hostname], parts.path):
+        return parts
+    if parts.hostname in MAP_HOSTS and (re.match(r'^/maps(?:/|$)', parts.path) or
+            (parts.hostname == 'maps.google.com' and parts.path in ('', '/'))):
+        return None
+    raise ValueError
+
+
+def map_redirect(parts, deadline):
+    # Pin the verified address, while authenticating the original TLS hostname.
+    addresses = socket.getaddrinfo(parts.hostname, 443, type=socket.SOCK_STREAM)
+    if not addresses:
+        raise ValueError
+    for _, _, _, _, address in addresses:
+        ip = ipaddress.ip_address(address[0])
+        if not ip.is_global or ip.is_multicast or ip.is_reserved or getattr(ip, 'ipv4_mapped', None):
+            raise ValueError
+    family, kind, proto, _, address = addresses[0]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    connection = http.client.HTTPSConnection(parts.hostname, timeout=remaining)
+    with socket.socket(family, kind, proto) as raw:
+        raw.settimeout(remaining)
+        raw.connect(address)
+        connection.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=parts.hostname)
+        try:
+            connection.request('GET', parts.path, headers={'Connection': 'close'})
+            with connection.getresponse() as response:
+                if response.status not in (301, 302, 303, 307, 308):
+                    raise ValueError
+                return response.getheader('Location')
+        finally:
+            connection.close()
+
+
+def expand_map_url(url, deadline):
+    for _ in range(3):
+        parts = map_target(url)
+        if parts is None:
+            return url
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        url = map_redirect(parts, deadline)
+    if map_target(url) is not None or time.monotonic() >= deadline:
+        raise ValueError
+    return url
+
+
+def pending_map(item, url, data):
+    if not item.pending_map_token or item.map_url != url or (item.place_name or item.map_url) != url:
+        return False
+    if 'pending_map_token' in data:
+        return data['pending_map_token'] == item.pending_map_token
+    # Old SQLite tables can reuse deleted IDs. Preserve those tables in place and
+    # require a token when a URL-only request cannot identify the original row.
+    if db.engine.dialect.name == 'sqlite':
+        schema = db.session.execute(text(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='item'"
+        )).scalar_one()
+        return bool(re.search(r'\bPRIMARY\s+KEY\s+AUTOINCREMENT\b', schema, re.IGNORECASE))
+    return True
+
+
+@api.post('/api/items/<int:item_id>/resolve-map')
+@jwt_required()
+def resolve_map(item_id):
+    item = ItineraryItem.query.filter_by(id=item_id).first_or_404()
+    if not has_trip_access(item.trip_id, get_jwt_identity(), require_editor=True):
+        return jsonify(error='forbidden'), 403
+    data = request.get_json(silent=True)
+    url = data.get('url') if isinstance(data, dict) else None
+    if not pending_map(item, url, data):
+        return jsonify(error='changed'), 409
+    db.session.remove()
+    if not map_slots.acquire(blocking=False):
+        return jsonify(error='busy'), 429
+    release_slot = True
+    try:
+        deadline = time.monotonic() + 4
+        if map_target(url) is None:
+            raise ValueError
+        if current_app.config['SOCKETIO_ASYNC_MODE'] == 'gevent':
+            with network_deadline(4):
+                resolved = expand_map_url(url, deadline)
+        else:
+            # A stalled DNS resolver must not occupy a request thread or spawn unlimited jobs.
+            task = map_workers.submit(expand_map_url, url, deadline)
+            task.add_done_callback(lambda _: map_slots.release())
+            release_slot = False
+            resolved = task.result(timeout=4)
+        return jsonify(url=resolved)
+    except (TimeoutError, FutureTimeout):
+        return jsonify(error='timeout'), 504
+    except (ValueError, OSError, http.client.HTTPException):
+        return jsonify(error='unresolved'), 422
+    finally:
+        if release_slot:
+            map_slots.release()
+
+
+def lock_itinerary_trips(trip_ids):
+    # Share the lock order of role changes and trip deletion. SQLite ignores FOR UPDATE.
+    if db.engine.dialect.name == 'sqlite':
+        db.session.execute(text('BEGIN IMMEDIATE'))
+    user = get_jwt_identity()
+    session = db.session.get(AuthSession, get_jwt()['sid'], with_for_update=True, populate_existing=True)
+    if not session or not valid_auth_session(session.id, user):
+        return jsonify(error='unauthorized'), 401
+    for trip_id in sorted(trip_ids):
+        db.session.get(Trip, trip_id, with_for_update=True, populate_existing=True)
+        if not has_trip_access(trip_id, user, require_editor=True):
+            return jsonify(error='forbidden'), 403
+    return None
+
+
+def itinerary_name(content, map_url):
+    # A long, unnamed URL already fits in map_url. Avoid truncating it in VARCHAR(100).
+    if isinstance(content, str) and len(content) > 100 and content == map_url:
+        return ''
+    return content
+
+
 @api.route('/api/items', methods=['GET', 'POST'])
 @jwt_required()
 def handle_items():
@@ -1449,27 +1591,49 @@ def handle_items():
         trip_id = data.get('trip_id')
         if not has_trip_access(trip_id, current_user_id, require_editor=True):
             return jsonify({"error": "您無權修改此行程"}), 403
-        new_item = ItineraryItem(trip_id=trip_id, day_number=data.get('day_number', 1), order_index=data.get('order_index', 0), place_name=data.get('content'), start_time=data.get('start_time'), memo=data.get('memo'), map_url=data.get('map_url'), category=data.get('category', '景點'))
+        name = itinerary_name(data.get('content'), data.get('map_url'))
+        if isinstance(name, str) and len(name) > 100:
+            return jsonify(error='行程名稱最多 100 字'), 422
+        new_item = ItineraryItem(
+            trip_id=trip_id, day_number=data.get('day_number', 1), order_index=data.get('order_index', 0),
+            place_name=name, start_time=data.get('start_time'), memo=data.get('memo'),
+            map_url=data.get('map_url'), category=data.get('category', '景點'),
+        )
+        if new_item.map_url and (name or new_item.map_url) == new_item.map_url:
+            try:
+                if map_target(new_item.map_url) is not None:
+                    new_item.pending_map_token = uuid.uuid4().hex
+            except ValueError:
+                pass  # Keep ordinary links editable without scheduling a lookup.
         db.session.add(new_item)
+        db.session.flush()
+        result = {"status": "success", "id": str(new_item.id)}
+        if new_item.pending_map_token:
+            result['pending_map_token'] = new_item.pending_map_token
         db.session.commit()
         # 💡 推播更新給同一行程的人
         emit_trip_update('itinerary_updated', {'action': 'add'}, trip_id)
-        return jsonify({"status": "success", "id": str(new_item.id)}), 201
+        return jsonify(result), 201
 
     trip_id = request.args.get('trip_id')
     if not has_trip_access(trip_id, current_user_id):
         return jsonify({"error": "您無權查看此行程"}), 403
     items = ItineraryItem.query.filter_by(trip_id=trip_id).order_by(ItineraryItem.order_index).all()
-    return jsonify([{"id": str(item.id), "content": item.place_name, "order_index": item.order_index, "day_number": item.day_number, "start_time": item.start_time, "memo": item.memo, "map_url": item.map_url, "category": item.category} for item in items])
+    return jsonify([{"id": str(item.id), "content": item.place_name or item.map_url or '', "order_index": item.order_index, "day_number": item.day_number, "start_time": item.start_time, "memo": item.memo, "map_url": item.map_url, "category": item.category} for item in items])
 
 @api.route('/api/items/<int:item_id>', methods=['PUT', 'DELETE'])
 @jwt_required()
 def modify_item(item_id):
-    current_user_id = get_jwt_identity()
-    item = ItineraryItem.query.get_or_404(item_id)
-    trip_id = item.trip_id
-    if not has_trip_access(trip_id, current_user_id, require_editor=True):
-        return jsonify({"error": "您無權修改此行程"}), 403
+    data = request.get_json() if request.method == 'PUT' else {}
+    resolving = 'expected_map_url' in data
+    # Serialize manual saves with resolution before reading the current item.
+    trip_id = db.session.query(ItineraryItem.trip_id).filter_by(id=item_id).scalar()
+    if trip_id is None:
+        return jsonify(error='deleted'), 404
+    denied = lock_itinerary_trips({trip_id})
+    if denied:
+        return denied
+    item = ItineraryItem.query.filter_by(id=item_id, trip_id=trip_id).with_for_update().first_or_404()
     if request.method == 'DELETE':
         db.session.delete(item)
         db.session.commit()
@@ -1477,8 +1641,25 @@ def modify_item(item_id):
         emit_trip_update('itinerary_updated', {'action': 'delete'}, trip_id)
         return jsonify({"status": "deleted"})
 
-    data = request.get_json()
-    item.place_name = data.get('content', item.place_name)
+    if resolving:
+        expected = data['expected_map_url']
+        if not pending_map(item, expected, data):
+            return jsonify(error='changed'), 409
+        name = data.get('content')
+        if not isinstance(name, str) or not name.strip() or len(name) > 100:
+            return jsonify(error='invalid_name'), 422
+        target = data.get('map_url', expected)
+        try:
+            if map_target(expected) is None or (target != expected and map_target(target) is not None):
+                raise ValueError
+        except ValueError:
+            return jsonify(error='invalid_url'), 422
+        data = {'content': name, 'map_url': target}
+    name = itinerary_name(data.get('content', item.place_name), data.get('map_url', item.map_url))
+    if isinstance(name, str) and len(name) > 100:
+        return jsonify(error='行程名稱最多 100 字'), 422
+    item.pending_map_token = None
+    item.place_name = name
     item.start_time = data.get('start_time', item.start_time)
     item.memo = data.get('memo', item.memo)
     item.map_url = data.get('map_url', item.map_url)
@@ -1492,19 +1673,26 @@ def modify_item(item_id):
 @api.route('/api/items/reorder', methods=['PUT'])
 @jwt_required()
 def reorder_items():
-    current_user_id = get_jwt_identity()
     data = request.get_json()
     reordered_items = data.get('reordered_items', [])
     trip_id = None
 
+    ids = [int(entry['id']) for entry in reordered_items]
+    trips = {row.id: row.trip_id for row in db.session.query(
+        ItineraryItem.id, ItineraryItem.trip_id).filter(ItineraryItem.id.in_(ids))}
+    if len(trips) != len(set(ids)):
+        return jsonify(error='changed'), 409
+    denied = lock_itinerary_trips(set(trips.values()))
+    if denied:
+        return denied
     for item_data in reordered_items:
-        item = ItineraryItem.query.get(int(item_data['id']))
-        if item:
-            if not has_trip_access(item.trip_id, current_user_id, require_editor=True):
-                return jsonify({"error": "您無權修改此行程"}), 403
-            trip_id = item.trip_id # 抓取 trip_id 供推播使用
-            item.order_index = item_data['order_index']
-            if 'day_number' in item_data: item.day_number = item_data['day_number']
+        item = db.session.get(ItineraryItem, int(item_data['id']))
+        if not item or item.trip_id != trips[item.id]:
+            return jsonify(error='changed'), 409
+        trip_id = item.trip_id
+        item.order_index = item_data['order_index']
+        if 'day_number' in item_data:
+            item.day_number = item_data['day_number']
 
     db.session.commit()
     if trip_id:
@@ -1767,6 +1955,7 @@ def initialize_local_database(flask_app):
     """Create only base tables and apply the verified auth migration locally."""
     from scripts.migrate_auth import migrate
     from scripts.migrate_expense_rates import migrate_expense_rates
+    from scripts.migrate_pending_map import migrate_pending_map
     from scripts.migrate_trip_invitations import migrate_trip_invitations
 
     with flask_app.app_context():
@@ -1776,6 +1965,7 @@ def initialize_local_database(flask_app):
         migrate(db.engine)
         migrate_expense_rates(db.engine)
         migrate_trip_invitations(db.engine)
+        migrate_pending_map(db.engine)
 
 
 if __name__ == '__main__':

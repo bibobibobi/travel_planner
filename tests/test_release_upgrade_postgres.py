@@ -8,7 +8,12 @@ import pytest
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
 
-from scripts import migrate_auth, migrate_expense_rates, migrate_trip_invitations
+from scripts import (
+    migrate_auth,
+    migrate_expense_rates,
+    migrate_pending_map,
+    migrate_trip_invitations,
+)
 
 
 def test_upgrade_223c000_and_rollback(monkeypatch):
@@ -81,14 +86,16 @@ ns['db'].create_all()
             migrate_trip_invitations.migrate_trip_invitations(engine)
     assert not inspect(engine).has_table('trip_invitation')
     migrate_trip_invitations.migrate_trip_invitations(engine)
+    migrate_pending_map.migrate_pending_map(engine)
     for migrate in (migrate_auth.migrate, migrate_expense_rates.migrate_expense_rates,
-                    migrate_trip_invitations.migrate_trip_invitations):
+                    migrate_trip_invitations.migrate_trip_invitations, migrate_pending_map.migrate_pending_map):
         migrate(engine)
     with engine.connect() as connection:
         assert connection.execute(text('SELECT count(*) FROM users')).scalar_one() == 2
         assert connection.execute(text('SELECT budget FROM trip')).scalar_one() == 123
         assert connection.execute(text('SELECT role FROM trip_shares')).scalar_one() == 'viewer'
         assert connection.execute(text('SELECT place_name FROM item')).scalar_one() == 'old item'
+        assert connection.execute(text('SELECT pending_map_token FROM item')).scalar_one() is None
         assert connection.execute(text('SELECT twd_amount FROM expense')).scalar_one() == 42
         assert connection.execute(text('SELECT image_url FROM expense')).scalar_one() == '/uploads/old.jpg'
         assert connection.execute(text('SELECT image_url FROM shopping_item')).scalar_one() == '/uploads/item.jpg'

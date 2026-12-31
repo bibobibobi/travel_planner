@@ -78,6 +78,7 @@ def artifact(revision, behavior, requirements=b'gunicorn==23.0.0\n'):
     data = io.BytesIO()
     files = {'app.py': (behavior + '\n').encode(), 'websocket_worker.py': b'worker',
              'auth_backend.py': b'auth', 'scripts/migrate_auth.py': b'migration',
+             'scripts/migrate_pending_map.py': b'migration',
              'scripts/migrate_expense_rates.py': b'migration', 'scripts/migrate_trip_invitations.py': b'migration',
              'requirements.txt': b'gunicorn==23.0.0\n', 'requirements-prod.txt': requirements,
              'REVISION': (revision + '\n').encode(), 'dist/index.html': b'<html>', 'dist/app.js': b'js'}

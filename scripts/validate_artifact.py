@@ -29,9 +29,19 @@ MAX_HEADERS = 2000
 CHUNK_SIZE = 64 * 1024
 REVISION_LIMIT = 128
 
+MAP_MIGRATION = "scripts/migrate_pending_map.py"
+# Only previously approved, byte-identical releases predate the fourth migration.
+LEGACY_ARTIFACTS = {
+    "3ff06cc13c711f2506f08a8dd5672176ac329184": "f875965c35a2595f0eda30c3b5a41107ff3229f122c67a9ee2b850c33feb878c",
+    "794f7b668bb424e1a74a619084a201f56f48a0ae": "9741ceca53bdf1bc14c44f65aae662c5ec75d4f6d84c6284d58f968bd1cdae8f",
+    "9430ee6ffddf362b21b95707145bc9d38ffd18de": "54547e411b7c1204ac79fc839598964c0d556135638bc6daee8ae17509f14a2f",
+    "b37dadec3df820c32901165ebe7d734e23353211": "422a88d18056caed4f85df147c471f3368c1170da4ee12550d8db08ea3bf7d00",
+    "fe7b74c3ee4d30bfa44cae9b93ee5785bc4431e4": "6092787f433895fd38236877e66277bb45d8ceef41c2644bd5b9ba11d1ac17a9",
+}
 REQUIRED = frozenset({
     "app.py", "auth_backend.py", "websocket_worker.py", "requirements.txt", "requirements-prod.txt",
     "scripts/migrate_auth.py", "scripts/migrate_expense_rates.py", "scripts/migrate_trip_invitations.py",
+    MAP_MIGRATION,
     "REVISION", "dist/index.html",
 })
 ROOT_FILES = REQUIRED - {"dist/index.html"}
@@ -369,9 +379,17 @@ def validate_snapshot(snapshot, revision, manifest=None, output_factory=None):
             raise ValidationError("tar archive has unexpected trailing data")
     except (tarfile.TarError, EOFError, OSError) as error:
         raise ValidationError("invalid or truncated tar archive") from error
-    if not REQUIRED <= seen:
-        raise ValidationError("archive is missing a required file")
-    if any(sizes[name] == 0 for name in REQUIRED):
+    missing = REQUIRED - seen
+    if missing:
+        if missing != {MAP_MIGRATION} or revision not in LEGACY_ARTIFACTS:
+            raise ValidationError("archive is missing a required file")
+        snapshot.seek(0)
+        legacy_digest = hashlib.sha256()
+        while block := snapshot.read(CHUNK_SIZE):
+            legacy_digest.update(block)
+        if legacy_digest.hexdigest() != LEGACY_ARTIFACTS[revision]:
+            raise ValidationError("archive is missing a required file")
+    if any(sizes[name] == 0 for name in REQUIRED - missing):
         raise ValidationError("archive contains an empty required file")
     if not javascript:
         raise ValidationError("archive is missing JavaScript build output")

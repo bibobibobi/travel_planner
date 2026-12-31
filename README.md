@@ -147,7 +147,7 @@ npm.cmd run dev
 
 本機工具強制 threading、僅綁定 `127.0.0.1:5001`，停用 debug 與 reloader；修改後端
 Python 程式後需要手動重啟，前端 Vite 熱更新不受影響。工具先建立缺少的基礎資料表，再
-使用同一資料庫 engine 執行版本化認證、匯率來源及旅程邀請 migration；不會用 `db.create_all()`
+使用同一資料庫 engine 執行版本化認證、匯率來源、旅程邀請及地圖解析 migration；不會用 `db.create_all()`
 建立認證表。既有正常版本會檢查後保留，新資料庫會
 建立版本紀錄。若已存在未版本化或結構不符的認證表，程式會拒絕啟動；請先備份並檢查，
 不要刪表或自行補版本號。Gunicorn 正式啟動不會執行本機初始化。
@@ -158,6 +158,13 @@ SQLite URL。設定 `AUTH_MIGRATION_DATABASE_URL` 指向受控測試資料庫，
 `.\venv\Scripts\python.exe scripts\migrate_auth.py` 可手動檢查／執行 migration。
 記帳匯率來源另使用同一環境變數執行 `.\venv\Scripts\python.exe scripts\migrate_expense_rates.py`。
 旅程邀請另使用相同環境變數執行 `.\venv\Scripts\python.exe scripts\migrate_trip_invitations.py`。
+地圖解析另使用相同環境變數執行 `.\venv\Scripts\python.exe scripts\migrate_pending_map.py`。
+此工具新增可為 NULL 的 `item.pending_map_token`，保留既有資料，重跑時驗證結構及版本。
+新建 SQLite 行程表使用 AUTOINCREMENT，避免刪除後重用 ID。舊 SQLite 表若未使用 AUTOINCREMENT，
+新版後端要求背景請求附上 token，舊前端會保留已儲存的短網址。PostgreSQL 與新建 SQLite 表支援舊版網址比對。
+新版後端啟動前須先完成 migration。舊後端可以讀寫新增欄位後的資料庫，但缺少手動儲存時清除 token 的保護。
+切換版本時應停止舊後端寫入並結束在途解析。若曾回滾至舊後端，再升級前需在停止寫入後
+將仍存在的 `pending_map_token` 清為 NULL，避免重用舊任務。發行工具及伺服器端驗證器須使用相同的檔案清單。
 新邀請在 24 小時內可供多個帳號使用，成員權限變更或移除會使既有邀請失效；舊式無狀態分享連結不再有效，既有成員不受影響。正式部署前須先審查並執行此 migration，確認新增檔案能隨 artifact 交付。回滾到舊版程式會重新接受尚在舊版有效期內的舊式連結，應先停止分享功能或確保所有舊連結失效後再回滾。
 獨立工具需先有對應基礎表，正式環境須經獨立審查與人工執行。
 
@@ -214,7 +221,7 @@ refresh token，後端會視為重放並撤銷 session，可能需要重新登�
 新版認證需先由管理者在確認備份及資料庫目標後，手動執行獨立的
 `scripts/migrate_auth.py`。以環境變數 `AUTH_MIGRATION_DATABASE_URL` 提供目標連線，
 再執行 `python scripts/migrate_auth.py`；不要把連線資訊放在命令列或版本庫。正式 Gunicorn
-啟動不會自動執行 migration；本機工具的行為見上方說明。候選 Artifact 白名單已加入認證模組及三個 migration，但正式伺服器的 root-owned Validator 尚須由管理員審查更新；部署及回滾前置作業見 [認證與分享升級](deploy/server/AUTH_UPGRADE.md)。
+啟動不會自動執行 migration；本機工具的行為見上方說明。候選 Artifact 白名單已加入認證模組及四個 migration，但正式伺服器的 root-owned Validator 尚須由管理員審查更新；部署及回滾前置作業見 [認證與分享升級](deploy/server/AUTH_UPGRADE.md)。
 
 `AUTH_COOKIE_SECURE` 正式 HTTPS 必須為 `true`，本機 HTTP 才可設為 `false`；前後端
 應使用相同主機名稱，並將前端 origin 加入 `ALLOWED_ORIGINS`。新的 Cookie 登入要求先

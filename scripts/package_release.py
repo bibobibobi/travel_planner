@@ -13,7 +13,8 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = {'app.py', 'auth_backend.py', 'websocket_worker.py', 'requirements.txt', 'requirements-prod.txt', 'REVISION',
-         'scripts/migrate_auth.py', 'scripts/migrate_expense_rates.py', 'scripts/migrate_trip_invitations.py'}
+         'scripts/migrate_auth.py', 'scripts/migrate_expense_rates.py', 'scripts/migrate_trip_invitations.py',
+         'scripts/migrate_pending_map.py'}
 STATIC_EXTENSIONS = frozenset({
     '.html', '.js', '.mjs', '.css', '.svg', '.png', '.jpg', '.jpeg', '.gif',
     '.webp', '.avif', '.ico', '.woff', '.woff2', '.ttf', '.otf',
