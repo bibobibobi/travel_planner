@@ -76,9 +76,48 @@ def test_quick_requires_default_and_retries_are_atomic(app, client, account):
     ('Cafe 7-11 ' + ADDRESS, 'Cafe 7-11'),
     ('大阪城 ' + ADDRESS.replace('日本', ' Japan'), '大阪城'),
     ('大阪城 1-1', '大阪城 1-1'),
-    ('京都車站 Higashishiokoji Kamadonocho, Shimogyo Ward, Kyoto, 日本',
-     '京都車站 Higashishiokoji Kamadonocho, Shimogyo Ward, Kyoto, 日本'),
-    ('大阪城 1-1 Osakajo, Chuo Ward, Osaka, 日本', '大阪城 1-1 Osakajo, Chuo Ward, Osaka, 日本'),
+    ('八坂神社本殿625 Gionmachi Kitagawa, Higashiyama...', '八坂神社本殿'),
+    ('京都車站 Higashishiokoji Kamadonocho, Shimogyo...', '京都車站'),
+    ('八坂神社本殿625 Gionmachi Kitagawa, Higashiyama Ward, Kyoto, 605-0073日本', '八坂神社本殿'),
+    ('京都車站 Higashishiokoji Kamadonocho, Shimogyo Ward, Kyoto, 日本', '京都車站'),
+    ('京都車站Higashishiokoji Kamadonocho, Shimogyo Ward, Kyoto, Japan', '京都車站'),
+    ('京都車站 Higashishiokoji Kamadonocho, Shimogyo Ward, Kyoto, 600-8216 Japan', '京都車站'),
+    ('京都車站 Higashishiokoji Kamadonocho, Shimogyo Ward, Kyoto, 600-8216', '京都車站'),
+    ('京都車站 Higashishiokoji Kamadonocho, Shimogyo Ward, Kyoto, 600-8216 日本', '京都車站'),
+    ('東京駅 Café & Bar 123 Main St, Boston, MA 02110, USA', '東京駅 Café & Bar'),
+    ('東京駅 Café 123 Main St, Boston, MA 02110, USA', '東京駅 Café'),
+    ('Museum 123 Main St, Boston, MA 02110, USA', 'Museum'),
+    ('Museum 12-3 Main St, Boston, MA 02110, USA', 'Museum'),
+    ('Studio54 Main Street, New York, NY 10001, USA', 'Studio54 Main Street, New York, NY 10001, USA'),
+    ('東京駅 2号館 Café 625 Gionmachi Kitagawa, Higashiyama Ward, Kyoto, Japan', '東京駅 2号館 Café'),
+    ('第2館 7-11, Rue de la Paix, Paris, France', '第2館 7-11'),
+    ('Art Café 21B Baker Street, London, UK', 'Art Café'),
+    ('Café 3, 12 King Street, Toronto, ON M5H 1A1, Canada', 'Café 3'),
+    ('京都車站 Higashishiokoji Kamadonocho, Shimogyo…', '京都車站'),
+    ('大阪城' + ADDRESS, '大阪城'),
+    ('第2館 Café & Bar（東京）12-3 Main Street, Boston, MA 02110, USA', '第2館 Café & Bar（東京）'),
+    ('Studio 54 123 Main St, New York, NY 10001, USA', 'Studio 54'),
+    ('台北101 7-11, 45 Shifu Road, Xinyi District, Taipei, Taiwan', '台北101 7-11'),
+    ('Café L’Étoile 5 Rue de la Paix, 75002 Paris, France', 'Café L’Étoile'),
+    ('臺北車站 3 Zhongxiao West Road, Zhongzheng District, Taipei, Taiwan', '臺北車站'),
+    ('Museo del Prado 23 Calle de Felipe IV, Madrid, España', 'Museo del Prado'),
+    ('Cafe 7-11, Main Street, Boston, MA 02110, USA', 'Cafe 7-11'),
+    ('Café 7-11, New York, NY 10001, USA', 'Café 7-11, New York, NY 10001, USA'),
+    ('Studio 54 Main Street, New York, NY 10001, USA', 'Studio 54 Main Street, New York, NY 10001, USA'),
+    ('Gallery 5, 2nd Floor, London, UK', 'Gallery 5, 2nd Floor, London, UK'),
+    ('東京駅 3F Café 7-11', '東京駅 3F Café 7-11'),
+    ('国立美術館 Unter den Linden, Berlin, Germany', '国立美術館 Unter den Linden, Berlin, Germany'),
+    ('美術館 Museum Road, London, UK', '美術館'),
+    ('東京駅 Marunouchi, Chiyoda Ward, Tokyo, Japan', '東京駅'),
+    ('Cafe 7-11, New York, NY, USA', 'Cafe 7-11, New York, NY, USA'),
+    ('Studio 54, Broadway, New York', 'Studio 54, Broadway, New York'),
+    ('第2館 3F & 4F, Tokyo, Japan', '第2館 3F & 4F, Tokyo, Japan'),
+    ('八坂神社本殿625 Gionmachi Kitagawa', '八坂神社本殿625 Gionmachi Kitagawa'),
+    ('京都車站 Higashishiokoji Kamadonocho, Shimogyo', '京都車站 Higashishiokoji Kamadonocho, Shimogyo'),
+    ('Café 123 Main Street', 'Café 123 Main Street'),
+    ('123 Main Street, Boston, MA 02110, USA', '123 Main Street, Boston, MA 02110, USA'),
+    ('1-1 Osakajo, Chuo Ward, Osaka, 540-0002日本', '1-1 Osakajo, Chuo Ward, Osaka, 540-0002日本'),
+    ('大阪城 1-1 Osakajo, Chuo Ward, Osaka, 日本', '大阪城'),
     ('大阪城 540-0002日本', '大阪城 540-0002日本'),
     (ADDRESS, ADDRESS),
     ('大阪城 ' + ADDRESS + ' 東門', '大阪城 ' + ADDRESS + ' 東門'),
@@ -89,6 +128,21 @@ def test_display_name_preserves_ambiguous_text_and_full_search(source, expected)
     assert parse_qs(urlsplit(url).query)['query'] == [source]
     url = 'https://maps.google.com/?' + urlencode({'q': source, 'ftid': 'test'})
     assert travel.shortcut_place(url) == (expected, url)
+
+
+@pytest.mark.parametrize(('path', 'query', 'expected'), [
+    ('/maps/place/Studio+54%2B%E6%9D%B1%E4%BA%AC', {'q': OSAKA}, 'Studio 54+東京'),
+    ('/maps/place/@35,139,15z', {'q': '八坂神社本殿625 Gionmachi Kitagawa, Higashiyama...'}, '八坂神社本殿'),
+    ('/maps/search/', {'query': '京都車站 Higashishiokoji Kamadonocho, Shimogyo...'}, '京都車站'),
+    ('/maps/place/Cafe+7-11', {'q': '123 Main St, New York, NY 10001, USA'}, 'Cafe 7-11'),
+    ('/maps', {'q': '35.0,139.0'}, '第2館 Café & Bar'),
+    ('/maps', {'q': '123 Main St, Boston, MA 02110, USA'}, '第2館 Café & Bar'),
+    ('/maps/place/7%2C11+Cafe', {}, '7,11 Cafe'),
+    ('/maps', {'q': '35,139,15z'}, '第2館 Café & Bar'),
+])
+def test_name_source_priority_and_exact_url(path, query, expected):
+    url = 'https://www.google.com' + path + '?' + urlencode(query) + '&entry=share#fragment'
+    assert travel.shortcut_place(f'第2館 Café & Bar\n{url}') == (expected, url)
 
 
 @pytest.mark.parametrize('url', [
@@ -300,7 +354,7 @@ def test_permissions_and_socket_scope(client, room_setup):
     assert not client.get(SETTINGS, headers=logins['editor']).json['available']
 
 
-@pytest.mark.parametrize('action', ['resolve', 'address', 'timeout', 'manual', 'delete', 'revoke', 'downgrade'])
+@pytest.mark.parametrize('action', ['resolve', 'address', 'coordinates', 'timeout', 'manual', 'delete', 'revoke', 'downgrade'])
 def test_background_resolution(app, client, account, monkeypatch, action):
     owner, trip, _ = account
     editor = register_and_login(client, 'editor@example.test')
@@ -316,6 +370,8 @@ def test_background_resolution(app, client, account, monkeypatch, action):
         assert release.wait(5)
         if action == 'timeout':
             raise TimeoutError
+        if action == 'coordinates':
+            return 'https://maps.google.com/?q=35,139'
         return OSAKA_URL if action == 'address' else FULL
 
     def submit(*args, **kwargs):
@@ -324,7 +380,7 @@ def test_background_resolution(app, client, account, monkeypatch, action):
     monkeypatch.setattr(travel, 'expand_map_url', expand)
     monkeypatch.setattr(travel, 'map_workers', Mock(submit=submit))
     try:
-        response = client.post(ADD, headers=headers, json={**QUICK, 'input': SHORT})
+        response = client.post(ADD, headers=headers, json={**QUICK, 'input': f'{OSAKA}\n{SHORT}'})
         assert response.status_code == 201 and started.wait(2)
         item = f"/api/items/{response.json['item_id']}"
         if action == 'manual':
@@ -345,9 +401,9 @@ def test_background_resolution(app, client, account, monkeypatch, action):
     if action == 'delete':
         assert not rows
     elif action == 'resolve':
-        assert (rows[0]['content'], rows[0]['map_url']) == ('Tokyo Tower', FULL)
-    elif action == 'address':
-        assert (rows[0]['content'], rows[0]['map_url']) == ('大阪城', OSAKA_URL)
+        assert (rows[0]['content'], rows[0]['map_url']) == ('Tokyo Tower', SHORT)
+    elif action in ('address', 'coordinates'):
+        assert (rows[0]['content'], rows[0]['map_url']) == ('大阪城', SHORT)
     else:
         assert rows[0]['map_url'] == SHORT
         assert rows[0]['content'] == ('手動修改' if action == 'manual' else SHORT)

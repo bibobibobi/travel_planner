@@ -1813,37 +1813,109 @@ def shortcut_days(trip_id):
     return jsonify(ok=True, days=days)
 
 
-# Google Maps can append a Japanese street address to the title in its q parameter.
-# Require all address components before trimming anything from the display name.
-JAPANESE_MAP_ADDRESS = re.compile(
-    r'(?:[,，]\s*|\s+)\d{1,4}-\d{1,4}(?:-\d{1,4})?\s+'
-    r"[A-Za-z][A-Za-z .'-]*[,，]\s*[A-Za-z][A-Za-z .'-]*\s+Ward[,，]\s*"
-    r"[A-Za-z][A-Za-z .'-]*[,，]\s*"
-    r'\d{3}-\d{4}\s*(?:日本|Japan)$',
+# Work backwards from locality fields. A number or a space alone is not a title boundary.
+MAP_DISTRICT = re.compile(r"[\w.'’ -]+(?: (?:Ward|District|Borough)|-ku|区|區)", re.IGNORECASE)
+MAP_STREET = re.compile(
+    r"(?:[^\W\d_][\w .’'/-]* (?:Street|St\.?|Road|Rd\.?|Avenue|Ave\.?|Boulevard|Blvd\.?|"
+    r"Lane|Ln\.?|Drive|Dr\.?|Way|Parkway|Square|Plaza)|"
+    r"(?:Rue|Avenue|Boulevard|Calle|Carrera|Via|Viale|Rua|Avenida|Straße|улица|ул\.|ถนน) "
+    r"[^\W\d_][\w .’'/-]*|[^\W\d_][\w .’'/-]*(?:straße|strasse|-ro|-gil|路|街|大道|通り))",
     re.IGNORECASE,
+)
+MAP_REGION = re.compile(
+    r"(?:[A-Z]{2,3}(?: \d{5}(?:-\d{4})?| [A-Z]\d[A-Z] \d[A-Z]\d)?|\d{3}-\d{4}(?:\s*(?:日本|Japan))?|"
+    r"(?:Japan|日本|台灣|臺灣|中国|中國|Korea|South Korea|대한민국|Taiwan|Hong Kong|香港|"
+    r"United States|United Kingdom|Canada|France|Deutschland|Germany|Italy|Italia|Spain|España|"
+    r"Portugal|Brazil|Brasil|Australia|Singapore|Thailand|ไทย|India|Mexico|México|Netherlands))",
+)
+MAP_NEIGHBORHOOD = re.compile(r"[a-zōū.'’ -]+(?:machi|cho|chō|jo|jō|uchi)(?: [a-zōū.'’-]+)*", re.IGNORECASE)
+MAP_EAST_ASIAN = r'[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]'
+MAP_HOUSE_NUMBER = r'\d{1,6}(?:[-‐‑–]\d{1,6}){0,2}[A-Za-z]?'
+MAP_ADDRESS_START = re.compile(
+    rf'(?P<separator>[,，]\s*|\s+|(?<={MAP_EAST_ASIAN})(?=[A-Za-z])|'
+    r'(?:(?<=[^\W\d_])|(?<=[）)]))(?=\d))'
+    rf'(?:(?P<number>{MAP_HOUSE_NUMBER})\s+)?(?=[^\W\d_])'
+)
+MAP_COORDINATES = re.compile(
+    r'[+-]?\d+(?:\.\d+)?\s*,\s*[+-]?\d+(?:\.\d+)?(?:\s*,\s*\d+(?:\.\d+)?z?)?', re.IGNORECASE
 )
 
 
 def shortcut_display_name(name):
-    address = JAPANESE_MAP_ADDRESS.search(name)
-    if address:
-        title = name[:address.start()].strip()
-        if title and any(char.isalpha() for char in title):
-            return title
+    separators = list(re.finditer(r'[,，]\s*', name))
+    if not separators:
+        return name
+    fields = re.split(r'[,，]\s*', name)
+    # These abbreviated district labels are useful only with a romanized neighborhood.
+    truncated = re.fullmatch(r'(?:Higashiyama|Shimogyo)(?:\.\.\.|…)', fields[-1], re.IGNORECASE)
+    for count in range(1, min(4, len(fields))):
+        locality = fields[-count:]
+        if truncated and count != 1:
+            break
+        if not all(any(c.isalpha() for c in field) for field in locality[:-1]):
+            continue
+        district = count >= 2 and MAP_DISTRICT.fullmatch(locality[0])
+        if not truncated and not (district and count == 2):
+            if not MAP_REGION.fullmatch(locality[-1]) or count == 1:
+                continue
+            if count == 3 and not (district or MAP_REGION.fullmatch(locality[1])):
+                continue
+        address = name[:separators[-count].start()]
+        # A numbered street is stronger evidence than a change of script inside a mixed name.
+        boundaries = sorted(MAP_ADDRESS_START.finditer(address), key=lambda match: not match['number'])
+        for boundary in boundaries:
+            title = address[:boundary.start()].strip()
+            street = address[boundary.end():].strip()
+            if not any(c.isalpha() for c in title):
+                continue
+            # A lone Latin word followed by a number can itself be a name, e.g. Studio 54.
+            if (boundary['number'] and re.fullmatch(r'\d{1,2}', boundary['number'])
+                    and re.fullmatch(r'[A-Za-z]+', title) and not boundary['separator'].startswith((',', '，'))):
+                continue
+            if not boundary['number'] and not (
+                    boundary['separator'].startswith((',', '，'))
+                    or re.search(MAP_EAST_ASIAN + '$', title)):
+                continue
+            if not boundary['number'] and re.search(rf'\b{MAP_HOUSE_NUMBER}\s+', street):
+                continue
+            if (district or truncated) and MAP_NEIGHBORHOOD.fullmatch(street):
+                return title
+            if not truncated and MAP_STREET.fullmatch(street):
+                return title
     return name
 
 
-def shortcut_map_name(url):
+def shortcut_map_name(url, label=None):
     parts = urlsplit(url)
     match = re.match(r'/maps/(?:place|search)/([^/]+)', parts.path)
     params = parse_qs(parts.query)
-    name = unquote(match[1].replace('+', ' ')) if match else (params.get('query') or params.get('q') or [''])[0]
-    name = name.strip()
-    if (not name or re.search(r'[\x00-\x1f]', name)
-            or re.match(r'@|place_id:|0x[\da-f]+:|[+-]?\d+(?:\.\d+)?\s*,\s*[+-]?\d', name, re.IGNORECASE)):
-        return None
-    name = shortcut_display_name(name)
-    return name if len(name) <= 100 else None
+    candidates = [unquote(match[1].replace('+', ' '))] if match else []
+    candidates.extend(params[key][0] for key in ('query', 'q') if len(params.get(key, [])) == 1)
+    for candidate in candidates:
+        name = candidate.strip()
+        if (not name or re.search(r'[\x00-\x1f\ufffd]', name)
+                or MAP_COORDINATES.fullmatch(name)
+                or re.match(r'@|place_id:|0x[\da-f]+:', name, re.IGNORECASE)):
+            continue
+        name = shortcut_display_name(name)
+        # An address-only query can locate the pin but doesn't identify the business.
+        if label and name == candidate.strip():
+            street = re.match(rf'{MAP_HOUSE_NUMBER}\s+([^,，]+)[,，]', name)
+            if street and MAP_STREET.fullmatch(street[1]):
+                return label
+        if len(name) <= 100:
+            return name
+    return None
+
+
+def shortcut_share_label(value, url):
+    # A separately shared title can accompany a coordinate or place-ID link.
+    label = value.replace(url, '', 1).strip()
+    if label and not re.search(r'[\x00-\x1f]|://', label):
+        title = shortcut_display_name(label)
+        if len(title) <= 100:
+            return title
+    return None
 
 
 def shortcut_place(value):
@@ -1863,15 +1935,17 @@ def shortcut_place(value):
         raise ValueError
     if map_target(url) is not None:
         return itinerary_name(url, url), url
-    return shortcut_map_name(url) or itinerary_name(url, url), url
+    label = shortcut_share_label(value, url)
+    name = shortcut_map_name(url, label) or label
+    return name or itinerary_name(url, url), url
 
 
-def resolve_shortcut_map(flask_app, *, user_id, token_hash, trip_id, item_id, url, pending_token):
+def resolve_shortcut_map(flask_app, *, user_id, token_hash, trip_id, item_id, url, pending_token, label=None):
     try:
         with flask_app.app_context():
             with network_deadline(4):
                 target = expand_map_url(url, time.monotonic() + 4)
-            name = shortcut_map_name(target)
+            name = shortcut_map_name(target, label) or label
             if not name:
                 return
             begin_itinerary_write()
@@ -1884,7 +1958,6 @@ def resolve_shortcut_map(flask_app, *, user_id, token_hash, trip_id, item_id, ur
             if not item or item.trip_id != trip_id or not pending_map(item, url, {'pending_map_token': pending_token}):
                 return
             item.place_name = name
-            item.map_url = target
             item.pending_map_token = None
             db.session.commit()
             emit_trip_update('itinerary_updated', {'action': 'update'}, trip_id)
@@ -1977,7 +2050,7 @@ def shortcut_add_item():
     emit_trip_update('itinerary_updated', {'action': 'add'}, trip_id)
     if token:
         schedule_shortcut_map(user_id=user_id, token_hash=token_hash, trip_id=trip_id,
-                              item_id=item_id, url=url, pending_token=token)
+                              item_id=item_id, url=url, pending_token=token, label=shortcut_share_label(data['input'], url))
     return jsonify(ok=True, duplicate=False, item_id=item_id, message=message), 201
 
 
