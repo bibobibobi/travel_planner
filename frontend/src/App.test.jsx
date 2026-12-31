@@ -50,6 +50,50 @@ describe('登入初始化', () => {
     fireEvent.click(screen.getByRole('button', { name: '購物清單' }));
     expect(screen.getByRole('button', { name: '依地點分組' }).getAttribute('aria-pressed')).toBe('true');
   });
+  it('手機購物工具列單鍵切換模式，保留順序、購買狀態及偏好，唯讀者仍能切換', async () => {
+    vi.stubGlobal('matchMedia', query => ({ matches: query === '(max-width: 768px)' }));
+    const trip = { id: 1, title: '手機購物', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
+    const items = [
+      { id: 1, name: '茶', location: '車站', is_bought: true },
+      { id: 2, name: '糖', location: '', is_bought: false },
+      { id: 3, name: '餅', location: '車站', is_bought: false },
+    ];
+    fetch.mockImplementation(async url => {
+      if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' });
+      if (url.endsWith('/api/auth/refresh')) return reply(200, { access_token: 'valid' });
+      if (url.endsWith('/api/trips')) return reply(200, [trip]);
+      if (url.includes('/api/shopping?')) return reply(200, items);
+      return reply(200, []);
+    });
+    const enterShopping = async () => {
+      render(<App />);
+      fireEvent.click(await screen.findByText(trip.title));
+      fireEvent.click(screen.getByRole('button', { name: '購物' }));
+      await screen.findByText('茶');
+    };
+    await enterShopping();
+    const toolbar = screen.getByRole('group', { name: '購物工具列' });
+    expect(within(toolbar).getByText('1 / 3')).toBeTruthy();
+    expect(screen.getByRole('progressbar').closest('.tab-page')).toBeNull();
+    expect(screen.queryByRole('group', { name: '購物清單顯示方式' })).toBeNull();
+    const toggle = within(toolbar).getByRole('button', { name: /切換至依地點分組/ });
+    expect(toggle.textContent).toBe('一般');
+    expect(toggle.querySelector('.lucide-arrow-left-right')).toBeTruthy();
+    fireEvent.click(toggle);
+    expect(screen.getByText('未指定地點')).toBeTruthy();
+    expect(toggle.textContent).toBe('分組');
+    expect(localStorage.getItem('travelShoppingMode')).toBe('location');
+    cleanup();
+    trip.role = 'viewer';
+    await enterShopping();
+    expect(screen.queryByRole('button', { name: '新增購物項目' })).toBeNull();
+    expect(screen.getAllByRole('checkbox').every(input => input.disabled)).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: /切換至一般清單/ }));
+    expect(screen.queryByText('未指定地點')).toBeNull();
+    expect(screen.getAllByRole('checkbox').map(input => input.checked)).toEqual([true, false, false]);
+    expect(screen.getAllByRole('checkbox').map(input => input.parentElement.querySelector('strong').textContent)).toEqual(['茶', '糖', '餅']);
+    expect(fetch.mock.calls.some(([url, options]) => url.includes('/api/shopping') && ['PUT', 'POST', 'DELETE'].includes(options?.method))).toBe(false);
+  });
   it('備註只在實際超過兩行時提供展開，資料更新後仍對應同一行程', async () => {
     const handlers = {}; socket.connected = true;
     socket.on.mockImplementation((name, handler) => { handlers[name] = handler; });
@@ -112,6 +156,7 @@ describe('登入初始化', () => {
     expect(screen.queryByLabelText('正在載入資料')).toBeNull();
   });
   it('AI 辨識等待期間防止重複與提交，關閉後忽略遲到結果且保留草稿', async () => {
+    vi.stubGlobal('matchMedia', query => ({ matches: query === '(max-width: 768px)' }));
     const trips = [1, 2].map(id => ({ id, title: `掃描旅程${id}`, start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' }));
     const pending = deferred(); let scanCount = 0;
     const data = { amount: '12', category: '飲食', date: '2026-01-02', receipt_details: { store_name: '測試店', items: [], subtotal: 12, discount: 0, total: 12 } };
@@ -129,7 +174,7 @@ describe('登入初始化', () => {
     const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage: vi.fn() });
     const toBlob = vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(callback => callback(new Blob(['image'], { type: 'image/jpeg' })));
     render(<App />); fireEvent.click(await screen.findByText('掃描旅程1'));
-    fireEvent.click(screen.getByRole('button', { name: '記帳本' }));
+    fireEvent.click(screen.getByRole('button', { name: '記帳' }));
     fireEvent.click(document.querySelector('.add-fab'));
     fireEvent.change(screen.getByPlaceholderText('金額 (JPY)'), { target: { value: '99' } });
     const upload = document.querySelector('input[type="file"][capture]');
@@ -220,7 +265,7 @@ describe('登入初始化', () => {
       return reply(200, []);
     });
     const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
-    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    vi.stubGlobal('matchMedia', query => ({ matches: query === '(prefers-reduced-motion: reduce)' }));
     render(<App />); fireEvent.click(await screen.findByText('跨年旅程'));
     const navigation = screen.getByRole('navigation', { name: '快速跳轉日期' });
     expect(within(navigation).getByText('Day 1 · 12/31')).toBeTruthy();
@@ -236,7 +281,74 @@ describe('登入初始化', () => {
     expect(document.getElementById('itinerary-day-2')).toBeTruthy();
     scroll.mockRestore();
   });
+  it('手機日期面板跳轉、捲動同步及新增預設日期，保留全部行程', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true }));
+    const trip = { id: 1, title: '手機日期旅程', start_date: '2026-12-30', end_date: '2027-01-02', role: 'owner' };
+    fetch.mockImplementation(async url => {
+      if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' });
+      if (url.endsWith('/api/auth/refresh')) return reply(200, { access_token: 'valid' });
+      if (url.endsWith('/api/trips')) return reply(200, [trip]);
+      return reply(200, []);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText(trip.title));
+    await screen.findByText('Day 4 (1/2)');
+    const list = document.querySelector('.itinerary-page');
+    const picker = screen.getByRole('button', { name: /行程日期\s*Day 1 · 12\/30/ });
+    expect(picker.closest('.mobile-toolbar')).toBe(screen.getByRole('button', { name: '新增行程' }).closest('.mobile-toolbar'));
+    expect(screen.queryByRole('navigation', { name: '快速跳轉日期' })).toBeNull();
+    Object.defineProperties(list, { scrollHeight: { value: 2000, configurable: true }, clientHeight: { value: 400 } });
+    list.scrollTo = vi.fn(({ top }) => { list.scrollTop = top; });
+    vi.spyOn(list, 'getBoundingClientRect').mockReturnValue({ top: 100 });
+    for (let day = 1; day <= 4; day++) {
+      vi.spyOn(document.getElementById('itinerary-day-' + day), 'getBoundingClientRect')
+        .mockImplementation(() => ({ top: 108 + (day - 1) * 500 - list.scrollTop }));
+    }
+    fireEvent.click(picker);
+    const panel = screen.getByRole('dialog', { name: '選擇日期' });
+    expect(within(panel).getByText('Day 1 · 12/30').closest('button').getAttribute('aria-current')).toBe('date');
+    fireEvent.click(within(panel).getByText('Day 3 · 1/1'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(list.scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: 'auto' });
+    expect(picker.textContent).toBe('行程日期Day 3 · 1/1');
+    list.scrollTop = 530;
+    fireEvent.scroll(list);
+    expect(picker.textContent).toBe('行程日期Day 2 · 12/31');
+    fireEvent.click(screen.getByRole('button', { name: '新增行程' }));
+    const day = screen.getByLabelText('行程日期');
+    expect(day.value).toBe('2');
+    const memo = screen.getByPlaceholderText('備註（選填）');
+    fireEvent.change(memo, { target: { value: '第一行\n第二行' } });
+    fireEvent.click(screen.getByRole('button', { name: '關閉新增表單' }));
+    fireEvent.click(screen.getByRole('button', { name: '新增行程' }));
+    expect(memo.value).toBe('第一行\n第二行');
+    fireEvent.change(day, { target: { value: '4' } });
+    expect(day.value).toBe('4');
+    fireEvent.click(screen.getByRole('button', { name: '關閉新增表單' }));
+    fireEvent.click(picker);
+    fireEvent.click(within(screen.getByRole('dialog')).getByText('願望清單'));
+    expect(list.scrollTo).toHaveBeenLastCalledWith({ top: 0, behavior: 'auto' });
+    expect(document.getElementById('wishlist-items').hidden).toBe(false);
+    expect(picker.textContent).toBe('行程日期願望清單');
+    fireEvent.click(screen.getByRole('button', { name: '新增行程' }));
+    expect(screen.getByLabelText('行程日期').value).toBe('0');
+    expect(document.querySelectorAll('.itinerary-day')).toHaveLength(5);
+    fireEvent.click(screen.getByRole('button', { name: '關閉新增表單' }));
+    fireEvent.click(screen.getByRole('button', { name: /願望清單 0/ }));
+    expect(picker.textContent).toBe('行程日期Day 1 · 12/30');
+    fireEvent.click(screen.getByRole('button', { name: /願望清單 0/ }));
+    expect(picker.textContent).toBe('行程日期願望清單');
+    list.scrollTo.mockImplementation(({ top }) => { list.scrollTop = Math.min(top, 800); });
+    Object.defineProperty(list, 'scrollHeight', { value: 1200, configurable: true });
+    fireEvent.click(picker);
+    fireEvent.click(within(screen.getByRole('dialog')).getByText('Day 3 · 1/1'));
+    fireEvent.scroll(list);
+    expect(picker.textContent).toBe('行程日期Day 3 · 1/1');
+    fireEvent.click(screen.getByRole('button', { name: '新增行程' }));
+    expect(screen.getByLabelText('行程日期').value).toBe('3');
+  });
   it('購買進度立即更新，連續點擊不會重複送出同一項請求', async () => {
+    vi.stubGlobal('matchMedia', query => ({ matches: query === '(max-width: 768px)' }));
     const trip = { id: 1, title: '進度旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
     const pending = deferred();
     const items = [{ id: '1', name: '茶', is_bought: false }, { id: '2', name: '糖', is_bought: false }];
@@ -249,12 +361,13 @@ describe('登入初始化', () => {
       return reply(200, []);
     });
     render(<App />); fireEvent.click(await screen.findByText('進度旅程'));
-    fireEvent.click(screen.getByRole('button', { name: '購物清單' }));
+    fireEvent.click(screen.getByRole('button', { name: '購物' }));
     await screen.findByText('茶');
     const checkbox = screen.getAllByRole('checkbox')[0];
     expect(screen.getByLabelText('購物進度').value).toBe(0);
     fireEvent.click(checkbox); fireEvent.click(checkbox);
     expect(screen.getByLabelText('購物進度').value).toBe(1);
+    expect(screen.getByText('1 / 2')).toBeTruthy();
     await waitFor(() => expect(fetch.mock.calls.filter(([url, options]) => url.endsWith('/api/shopping/1') && options?.method === 'PUT')).toHaveLength(1));
     items[0].is_bought = true;
     await act(async () => pending.resolve(reply(200)));
@@ -293,7 +406,7 @@ describe('登入初始化', () => {
       return reply(200, []);
     });
     render(<App />); fireEvent.click(await screen.findByText('防重複旅程'));
-    const input = screen.getByPlaceholderText('想去的景點...');
+    const input = screen.getByPlaceholderText('輸入景點名稱或 Google Maps 連結');
     fireEvent.change(input, { target: { value: '景點' } });
     fireEvent.submit(input.closest('form')); fireEvent.submit(input.closest('form'));
     await waitFor(() => expect(fetch.mock.calls.filter(([url, options]) => url.endsWith('/api/items') && options?.method === 'POST')).toHaveLength(1));
@@ -360,6 +473,7 @@ describe('登入初始化', () => {
     expect(within(detail).queryByText(/查看原始收據照片/)).toBeNull();
   });
   it('新增面板關閉保留草稿，失敗保持開啟，成功才關閉', async () => {
+    vi.stubGlobal('matchMedia', query => ({ matches: query === '(max-width: 768px)' }));
     const trip = { id: 1, title: '面板測試', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
     let status = 503;
     fetch.mockImplementation(async (url, options = {}) => {
@@ -374,15 +488,15 @@ describe('登入初始化', () => {
     fireEvent.click(fab);
     let dialog = screen.getByRole('dialog', { name: '新增行程' });
     expect(document.body.style.overflow).toBe('hidden');
-    fireEvent.change(within(dialog).getByPlaceholderText('想去的景點...'), { target: { value: '未完成行程' } });
+    fireEvent.change(within(dialog).getByPlaceholderText('輸入景點名稱或 Google Maps 連結'), { target: { value: '未完成行程' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '關閉新增表單' }));
     expect(document.body.style.overflow).toBe('');
     fireEvent.click(fab);
     dialog = screen.getByRole('dialog', { name: '新增行程' });
-    expect(within(dialog).getByPlaceholderText('想去的景點...').value).toBe('未完成行程');
+    expect(within(dialog).getByPlaceholderText('輸入景點名稱或 Google Maps 連結').value).toBe('未完成行程');
     fireEvent.click(within(dialog).getByRole('button', { name: '＋ 加入' }));
     await waitFor(() => expect(within(dialog).getByRole('alert')).toBeTruthy());
-    expect(within(dialog).getByPlaceholderText('想去的景點...').value).toBe('未完成行程');
+    expect(within(dialog).getByPlaceholderText('輸入景點名稱或 Google Maps 連結').value).toBe('未完成行程');
     status = 201;
     fireEvent.click(within(dialog).getByRole('button', { name: '＋ 加入' }));
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '新增行程' })).toBeNull());
@@ -400,7 +514,7 @@ describe('登入初始化', () => {
     fireEvent.click(await screen.findByText('導航測試'));
     const mobile = document.querySelector('.mobile-tabs');
     const buttons = mobile.querySelectorAll('button');
-    const itineraryInput = screen.getByPlaceholderText('想去的景點...');
+    const itineraryInput = screen.getByPlaceholderText('輸入景點名稱或 Google Maps 連結');
     fireEvent.change(itineraryInput, { target: { value: '行程草稿' } });
     fireEvent.click(buttons[1]);
     expect(buttons[1].getAttribute('aria-current')).toBe('page');
@@ -410,7 +524,7 @@ describe('登入初始化', () => {
     expect(buttons[2].getAttribute('aria-current')).toBe('page');
     fireEvent.change(screen.getByPlaceholderText('金額 (JPY)'), { target: { value: '42' } });
     fireEvent.click(screen.getByRole('button', { name: '行程看板' }));
-    expect(screen.getByPlaceholderText('想去的景點...').value).toBe('行程草稿');
+    expect(screen.getByPlaceholderText('輸入景點名稱或 Google Maps 連結').value).toBe('行程草稿');
     fireEvent.click(buttons[1]);
     expect(screen.getByPlaceholderText('想買什麼？ (如: 防曬乳)').value).toBe('購物草稿');
     fireEvent.click(screen.getByRole('button', { name: '記帳本' }));
@@ -761,7 +875,7 @@ describe('登入初始化', () => {
     expect(posts[1][1].body.get('item_image').type).toBe('image/jpeg');
     context.mockRestore(); toBlob.mockRestore();
   });
-  it('行程名稱控制選填地圖欄位，失敗保留資料並在成功後重設', async () => {
+  it('行程備註固定顯示，名稱自動建立搜尋網址，失敗保留資料並在成功後重設', async () => {
     const trip = { id: 1, title: '地圖測試旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
     let postStatus = 503;
     const items = [];
@@ -778,19 +892,16 @@ describe('登入初始化', () => {
     });
     render(<App />);
     fireEvent.click(await screen.findByText('地圖測試旅程'));
-    let name = screen.getByPlaceholderText('想去的景點...');
-    const mapPlaceholder = 'Google Map 連結 (選填)';
+    let name = screen.getByPlaceholderText('輸入景點名稱或 Google Maps 連結');
     const memoPlaceholder = '備註（選填）';
-    expect(screen.queryByPlaceholderText(mapPlaceholder)).toBeNull();
-    expect(screen.queryByPlaceholderText(memoPlaceholder)).toBeNull();
-    fireEvent.change(name, { target: { value: '  ' } });
-    expect(screen.queryByPlaceholderText(mapPlaceholder)).toBeNull();
-    fireEvent.change(name, { target: { value: '景點' } });
     const memo = screen.getByPlaceholderText(memoPlaceholder);
-    const map = screen.getByPlaceholderText(mapPlaceholder);
+    expect(screen.queryByPlaceholderText('Google Map 連結 (選填)')).toBeNull();
+    expect(screen.getAllByRole('combobox')).toHaveLength(1);
+    fireEvent.change(name, { target: { value: '景點' } });
+    expect(screen.getByPlaceholderText(memoPlaceholder)).toBe(memo);
     let contentHeight = 100;
     vi.spyOn(memo, 'getClientRects').mockReturnValue([{}]);
-    vi.spyOn(map, 'getBoundingClientRect').mockReturnValue({ height: 44 });
+    vi.spyOn(name, 'getBoundingClientRect').mockReturnValue({ height: 44 });
     Object.defineProperty(memo, 'scrollHeight', { configurable: true, get: () => contentHeight });
     fireEvent.change(memo, { target: { value: '第一行\n第二行' } });
     expect(parseFloat(memo.style.height)).toBeGreaterThan(44);
@@ -801,45 +912,154 @@ describe('登入初始化', () => {
     fireEvent.change(memo, { target: { value: '第一行\n第二行' } });
     fireEvent.change(name, { target: { value: '' } });
     expect(screen.getByPlaceholderText(memoPlaceholder).value).toBe('第一行\n第二行');
-    expect(screen.getByPlaceholderText(mapPlaceholder).value).toBe('');
     fireEvent.change(name, { target: { value: '景點' } });
-    fireEvent.change(screen.getByPlaceholderText(mapPlaceholder), { target: { value: 'https://maps.google.com/test' } });
     fireEvent.change(name, { target: { value: '' } });
-    expect(screen.getByPlaceholderText(mapPlaceholder).value).toBe('https://maps.google.com/test');
     expect(screen.getByPlaceholderText(memoPlaceholder).value).toBe('第一行\n第二行');
     fireEvent.change(name, { target: { value: '景點' } });
-    expect(screen.getByPlaceholderText(mapPlaceholder).value).toBe('https://maps.google.com/test');
-    fireEvent.click(document.querySelector('.add-fab'));
-    fireEvent.click(screen.getByRole('button', { name: '關閉新增表單' }));
-    fireEvent.click(document.querySelector('.add-fab'));
-    expect(screen.getByPlaceholderText(memoPlaceholder).value).toBe('第一行\n第二行');
-    fireEvent.click(screen.getByRole('button', { name: '關閉新增表單' }));
     fireEvent.click(screen.getByRole('button', { name: '購物清單' }));
     fireEvent.click(screen.getByRole('button', { name: '行程看板' }));
-    name = screen.getByPlaceholderText('想去的景點...');
+    name = screen.getByPlaceholderText('輸入景點名稱或 Google Maps 連結');
     expect(screen.getByPlaceholderText(memoPlaceholder).value).toBe('第一行\n第二行');
     fireEvent.click(screen.getByRole('button', { name: '＋ 加入' }));
     await screen.findByText('伺服器暫時無法使用，請稍後再試。');
     expect(screen.queryByText('已新增行程')).toBeNull();
     expect(name.value).toBe('景點');
-    expect(screen.getByPlaceholderText(mapPlaceholder).value).toBe('https://maps.google.com/test');
     expect(screen.getByPlaceholderText(memoPlaceholder).value).toBe('第一行\n第二行');
     postStatus = 201;
     fireEvent.click(screen.getByRole('button', { name: '＋ 加入' }));
-    await waitFor(() => expect(screen.queryByPlaceholderText(mapPlaceholder)).toBeNull());
-    expect(screen.getByText('已新增行程')).toBeTruthy();
+    expect(await screen.findByText('已新增行程')).toBeTruthy();
     const posts = fetch.mock.calls.filter(([url, options]) => url.endsWith('/api/items') && options?.method === 'POST');
     expect(posts).toHaveLength(2);
-    expect(JSON.parse(posts[1][1].body)).toMatchObject({ content: '景點', map_url: 'https://maps.google.com/test', memo: '第一行\n第二行', day_number: 2, category: '景點' });
+    expect(JSON.parse(posts[1][1].body)).toMatchObject({ content: '景點', map_url: 'https://www.google.com/maps/search/?api=1&query=%E6%99%AF%E9%BB%9E', memo: '第一行\n第二行', day_number: 2 });
     expect((await screen.findByText('第一行 第二行', { normalizer: value => value.replace(/\s+/g, ' ').trim() })).closest('.itinerary-note').textContent).toBe('第一行\n第二行');
     expect(name.value).toBe('');
-    fireEvent.change(name, { target: { value: '下一個景點' } });
-    expect(screen.getByPlaceholderText(mapPlaceholder).value).toBe('');
+    expect(JSON.parse(posts[1][1].body)).not.toHaveProperty('category');
+    fireEvent.change(name, { target: { value: 'https://www.google.com/maps/place/Tokyo+Tower/@35,139,15z' } });
     fireEvent.click(screen.getByRole('button', { name: '＋ 加入' }));
     await waitFor(() => expect(fetch.mock.calls.filter(([url, options]) => url.endsWith('/api/items') && options?.method === 'POST')).toHaveLength(3));
     const last = fetch.mock.calls.filter(([url, options]) => url.endsWith('/api/items') && options?.method === 'POST').at(-1);
-    expect(JSON.parse(last[1].body).map_url).toBe('');
+    expect(JSON.parse(last[1].body)).toMatchObject({ content: 'Tokyo Tower', map_url: 'https://www.google.com/maps/place/Tokyo+Tower/@35,139,15z' });
     expect(JSON.parse(last[1].body).memo).toBe('');
+    expect(screen.getByRole('link', { name: '開啟 景點 的地圖搜尋' })).toBeTruthy();
+    for (const value of ['https://www.google.com/maps?q=place_id:ChIJ123', 'https://maps.google.com/?q=35,139,15z',
+      'https://maps.app.goo.gl.evil.example/abc', 'javascript:alert(1)']) {
+      fireEvent.change(name, { target: { value } });
+      fireEvent.click(screen.getByRole('button', { name: '＋ 加入' }));
+      await screen.findByText(value);
+      expect(items.at(-1).content).toBe(value);
+      expect(items.at(-1).map_url).toBe(value.includes('google.com') ? value : '');
+    }
+    expect(fetch.mock.calls.some(([url]) => url.endsWith('/resolve-map'))).toBe(false);
+  });
+  it.each(['完成', '舊版後端', '無 token 後端', '切換旅程', '手動修改', '逾時', '失敗', '登出', '換帳號', '撤銷權限'])('短網址先新增，背景%s後只更新仍有效的原始項目', async outcome => {
+    const trip = { id: 1, title: '短網址旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
+    let role = trip.role;
+    const handlers = {};
+    socket.connected = true;
+    socket.on.mockImplementation((name, handler) => { handlers[name] = handler; });
+    socket.timeout = vi.fn(() => socket);
+    socket.emit = vi.fn((name, _data, done) => { if (name === 'join_trip') done({ ok: true }); });
+    const short = 'https://maps.app.goo.gl/ABC123';
+    const token = ['舊版後端', '無 token 後端'].includes(outcome) ? {} : { pending_map_token: 'a'.repeat(32) };
+    const pending = deferred();
+    let item;
+    let signal;
+    fetch.mockImplementation(async (url, options = {}) => {
+      if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' });
+      if (url.endsWith('/api/auth/refresh')) return reply(200, { access_token: 'valid' });
+      if (url.endsWith('/api/trips')) return reply(200, [{ ...trip, role }]);
+      if (url.endsWith('/api/items')) {
+        item = { ...JSON.parse(options.body), id: '1' };
+        return reply(201, { id: '1', ...token });
+      }
+      if (url.includes('/api/items?')) return reply(200, item ? [item] : []);
+      if (url.endsWith('/resolve-map')) {
+        signal = options.signal;
+        return pending.promise;
+      }
+      if (url.endsWith('/api/items/1')) return reply(200);
+      return reply(200, []);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText(trip.title));
+    fireEvent.change(screen.getByPlaceholderText('輸入景點名稱或 Google Maps 連結'), { target: { value: short } });
+    const timer = vi.spyOn(globalThis, 'setTimeout');
+    fireEvent.click(screen.getByRole('button', { name: '＋ 加入' }));
+    await screen.findByText('已新增行程');
+    const title = await screen.findByText(short);
+    expect(item).toMatchObject({ content: short, map_url: short });
+    expect(signal.aborted).toBe(false);
+    if (outcome === '切換旅程') fireEvent.click(screen.getByRole('button', { name: '大廳' }));
+    if (outcome === '登出') {
+      const { authClient } = await import('./authClient');
+      await act(async () => authClient.logout());
+    }
+    if (outcome === '換帳號') {
+      const { authClient } = await import('./authClient');
+      await act(async () => authClient.login('mock@example.test', 'demo'));
+    }
+    if (outcome === '撤銷權限') {
+      role = 'viewer';
+      act(() => handlers.members_updated({ trip_id: 1 }));
+      await waitFor(() => expect(signal.aborted).toBe(true));
+    }
+    if (outcome === '手動修改') {
+      const card = title.closest('[style*="translateX"]');
+      fireEvent.mouseDown(card, { clientX: 150 });
+      fireEvent.mouseMove(card, { clientX: 50 });
+      fireEvent.mouseUp(card);
+      fireEvent.click(within(card.parentElement).getByRole('button', { name: '編輯' }));
+    }
+    if (outcome === '逾時') timer.mock.calls.find(([, ms]) => ms === 5000)[0]();
+    timer.mockRestore();
+    if (!['完成', '舊版後端', '無 token 後端', '失敗'].includes(outcome)) expect(signal.aborted).toBe(true);
+    const lookup = fetch.mock.calls.find(([url]) => url.endsWith('/resolve-map'));
+    expect(JSON.parse(lookup[1].body)).toEqual({ url: short, ...token });
+    const resolved = reply(200, { url: 'https://www.google.com/maps/place/Tokyo+Tower/' });
+    const replies = { 舊版後端: reply(404), 失敗: reply(422) };
+    await act(async () => pending.resolve(replies[outcome] ?? resolved));
+    const updates = fetch.mock.calls.filter(([url]) => url.endsWith('/api/items/1'));
+    expect(updates).toHaveLength(['完成', '無 token 後端'].includes(outcome) ? 1 : 0);
+    if (outcome === '舊版後端') expect(screen.getByText(short)).toBeTruthy();
+    if (updates.length) expect(JSON.parse(updates[0][1].body)).toEqual({
+      content: 'Tokyo Tower', expected_map_url: short, map_url: 'https://www.google.com/maps/place/Tokyo+Tower/', ...token,
+    });
+  });
+  it('行程時間軸將觸控拖曳與滑動、地圖操作分流', async () => {
+    const trip = { id: 1, title: '時間軸旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
+    const item = { id: '1', content: '晚餐', day_number: 1, order_index: 0, category: '食物', map_url: 'https://maps.google.com/example' };
+    fetch.mockImplementation(async url => {
+      if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' });
+      if (url.endsWith('/api/auth/refresh')) return reply(200, { access_token: 'valid' });
+      if (url.endsWith('/api/trips')) return reply(200, [trip]);
+      if (url.includes('/api/items?')) return reply(200, [item]);
+      return reply(200, []);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText(trip.title));
+    const title = await screen.findByText(item.content);
+    const handle = screen.getByRole('button', { name: /拖曳排序.*晚餐/ });
+    expect(handle.textContent).toBe('—');
+    const link = screen.getByRole('link', { name: /晚餐.*地圖/ });
+    const wishlist = screen.getByRole('button', { name: /願望清單/ });
+    const touch = { touches: [{ clientX: 150, clientY: 100 }] };
+    fireEvent.touchStart(link, touch);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
+    expect(wishlist.disabled).toBe(false);
+    fireEvent.touchEnd(link, { touches: [] });
+    fireEvent.touchStart(title, touch);
+    fireEvent.touchMove(title, { touches: [{ clientX: 140, clientY: 30 }] });
+    fireEvent.touchEnd(title, { touches: [] });
+    expect(screen.queryByRole('button', { name: '編輯' })).toBeNull();
+    fireEvent.touchStart(title, touch);
+    await waitFor(() => expect(wishlist.disabled).toBe(true));
+    fireEvent.touchCancel(title, { touches: [] });
+    await waitFor(() => expect(wishlist.disabled).toBe(false));
+    expect(fetch.mock.calls.some(([url]) => url.endsWith('/api/items/reorder'))).toBe(false);
+    fireEvent.touchStart(title, touch);
+    fireEvent.touchMove(title, { touches: [{ clientX: 50, clientY: 100 }] });
+    fireEvent.touchEnd(title, { touches: [] });
+    expect(screen.getByRole('button', { name: '編輯' })).toBeTruthy();
   });
   it('編輯既有行程時保留並顯示原本的地圖連結', async () => {
     const trip = { id: 1, title: '編輯測試旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
@@ -859,7 +1079,15 @@ describe('登入初始化', () => {
     fireEvent.mouseMove(foreground, { clientX: 50 });
     fireEvent.mouseUp(foreground);
     fireEvent.click(within(foreground.parentElement).getByRole('button', { name: '編輯' }));
-    expect(screen.getByPlaceholderText('Google Map 連結').value).toBe('https://maps.google.com/existing');
+    const link = screen.getByPlaceholderText('Google Map 連結');
+    expect(link.value).toBe('https://maps.google.com/existing');
+    expect(link.closest('[data-rfd-draggable-id]').querySelector('select')).toBeNull();
+    fireEvent.change(link, { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: '儲存' }));
+    await waitFor(() => expect(fetch.mock.calls.some(([url]) => url.endsWith('/api/items/1'))).toBe(true));
+    const saved = JSON.parse(fetch.mock.calls.find(([url]) => url.endsWith('/api/items/1'))[1].body);
+    expect(saved.map_url).toBe('');
+    expect(saved).not.toHaveProperty('category');
   });
   it('CNY 記帳顯示估算來源與支出並以 CNY 送出新增', async () => {
     const trip = { id: 1, title: '測試旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
@@ -977,7 +1205,7 @@ describe('登入初始化', () => {
     expect(screen.getByRole('button', { name: /事前預約花費/ }).textContent).toBe('事前預約花費≈ 5,200 TWD');
     expect(row.querySelector('.expense-meta')).toBeNull();
     expect(row.textContent).not.toContain('事前預約');
-    expect(screen.getByRole('button', { name: '新增記帳' }).closest('.expense-actions')).toBeTruthy();
+    expect(document.querySelector('.mobile-toolbar')).toBeNull();
     expect(document.querySelector('.expense-toolbar .add-fab')).toBeNull();
     fireEvent.click(row);
     const detail = screen.getByRole('dialog', { name: '收據詳情' });
@@ -1045,7 +1273,7 @@ describe('登入初始化', () => {
     const list = (await screen.findByText('午餐')).closest('ul');
     list.scrollTop = 560;
     const summary = screen.getByRole('button', { name: /旅程總花費/ });
-    expect(summary.closest('.expense-actions')).toBeTruthy();
+    expect(summary.closest('.mobile-toolbar')).toBe(screen.getByRole('button', { name: '新增記帳' }).closest('.mobile-toolbar'));
     expect(summary.textContent).toBe('旅程總花費≈ 815 TWD');
     expect(summary.querySelector('.lucide-chevron-up')).toBeTruthy();
     expect(document.querySelector('.expense-summary')).toBeNull();
@@ -1072,11 +1300,17 @@ describe('登入初始化', () => {
     fireEvent.click(screen.getByRole('button', { name: '關閉花費統計' }));
     expect(list.scrollTop).toBe(560);
     fireEvent.click(tabs.getByRole('button', { name: '購物' }));
+    const shopping = document.querySelector('.shopping-page');
+    shopping.style.overflowY = 'auto';
+    shopping.scrollTop = 120;
     fireEvent.click(tabs.getByRole('button', { name: '記帳' }));
     const restored = screen.getByText('午餐').closest('ul');
     // jsdom 未套用手機媒體查詢，直接模擬列表的捲動樣式。
     restored.style.overflowY = 'auto';
     await waitFor(() => expect(restored.scrollTop).toBe(560));
+    fireEvent.click(tabs.getByRole('button', { name: '購物' }));
+    shopping.scrollTop = 0;
+    await waitFor(() => expect(shopping.scrollTop).toBe(120));
   });
   it('各旅程預設顯示所有天數，手動篩選與新增日期互不干擾', async () => {
     const handlers = {};

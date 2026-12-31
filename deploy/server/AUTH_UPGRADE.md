@@ -60,7 +60,7 @@ bash deploy/server/test-pipeline-linux.sh "$PWD" --recovery-only
 
 核對實際服務、部署 controller 狀態、Nginx、Python 3.10 和 PostgreSQL 14；`deploy/server/INSTALL.md` 的歷史 revision 不代表現在正式狀態。檢查 lifecycle lock、排程與部署狀態，不輸出 `.env` 或資料庫連線。保留 root-only 管理工作階段，確認已備份資料庫、uploads、現有 release 與 root 工具，並在隔離環境演練還原。
 
-新版 artifact 的精確白名單增加 `auth_backend.py` 和 `scripts/migrate_auth.py`、`scripts/migrate_expense_rates.py`、`scripts/migrate_trip_invitations.py`。本機工具、資料庫與環境檔不在白名單。server-side extractor 從 `/opt/travel-app/tools/` 匯入 validator；現有 root-owned `/opt/travel-app/tools/validate_artifact.py` 必須由管理員用經審查、可追溯到最終 commit 的同名候選檔更新。`extract_artifact.py` API 未變，但應比對已安裝版本並以兩者組合執行隔離驗證。Release Builder 本次不需更新；Controller 則必須與前述 Policy、Transaction 及 Pipeline 候選模組一併更新並驗證。若現有檔案不同於已審查基線，停止調查。新的 validator 不再接受缺少新增必要檔的舊 artifact；現有 release 的安全回滾問題也不能靠保留舊 validator 解決。
+新版 artifact 的精確白名單增加 `auth_backend.py` 和 `scripts/migrate_auth.py`、`scripts/migrate_expense_rates.py`、`scripts/migrate_trip_invitations.py`、`scripts/migrate_pending_map.py`。本機工具、資料庫與環境檔不在白名單。server-side extractor 從 `/opt/travel-app/tools/` 匯入 validator；現有 root-owned `/opt/travel-app/tools/validate_artifact.py` 必須由管理員用經審查、可追溯到最終 commit 的同名候選檔更新。`extract_artifact.py` API 未變，但應比對已安裝版本並以兩者組合執行隔離驗證。Release Builder 本次不需更新；Controller 則必須與前述 Policy、Transaction 及 Pipeline 候選模組一併更新並驗證。若現有檔案不同於已審查基線，停止調查。新的 validator 不再接受缺少新增必要檔的舊 artifact；現有 release 的安全回滾問題也不能靠保留舊 validator 解決。
 
 以下僅供管理員確認備份與授權後，在無部署工作持鎖的維護窗口執行；`<verified-source>` 必須是經獨立審查、校驗並由 root 控制的最終 commit 來源，不可直接使用可被非特權帳號修改的工作目錄：
 
@@ -79,19 +79,20 @@ sudo stat -c '%U:%G %a %n' /opt/travel-app/tools/validate_artifact.py
 
 停止用戶寫入及 Socket 服務、確認沒有尚在執行的工作，再備份 PostgreSQL 和同一時間點的 uploads；備份須包含 schema、角色所需權限、資料、版本及校驗資訊。使用受限帳號及 root-only 位置，不把密碼放在命令列或日誌。先在獨立資料庫演練 `pg_restore`、抽樣帳號／分享／金額／圖片並確認可讀，不以備份成功訊息代替還原測試。記錄備份完成時刻及寫入停止時間。資料庫與 uploads 的快照不一致會造成圖片遺失或孤兒；還原舊快照也會失去快照後寫入資料。
 
-三個工具均使用 SQLAlchemy 獨立交易、結構及版本驗證、可重跑；正式 migration **不使用 `db.create_all()`**。以受信任 artifact 對應的受限環境、經管理員確認只指向目標資料庫的設定，依序人工執行：
+四個工具均使用 SQLAlchemy 獨立交易、結構及版本驗證、可重跑；正式 migration **不使用 `db.create_all()`**。以受信任 artifact 對應的受限環境、經管理員確認只指向目標資料庫的設定，依序人工執行：
 
 1. `scripts/migrate_auth.py`：`auth_schema_version`、`auth_session`、`refresh_token` 及索引。
 2. `scripts/migrate_expense_rates.py`：`expense_rate_schema_version` 與 nullable `expense.rate_source`；不重算歷史金額。
 3. `scripts/migrate_trip_invitations.py`：`trip_invitation_schema_version`、`trip_invitation` 與索引。
+4. `scripts/migrate_pending_map.py`：`pending_map_schema_version` 及可為 NULL 的 `item.pending_map_token`。既有行程保留原值，停止舊版寫入及背景解析後再切換版本。
 
-每個工具讀取 `AUTH_MIGRATION_DATABASE_URL`；由受信任的執行環境注入，不放入指令列或版本庫。失敗即停止，不執行下一步；保留錯誤與 transaction 狀態，檢查已完成的版本及結構。各工具的 transaction 不跨三個工具：第二或第三個失敗不會自動撤銷前面已提交的 migration。維護窗口中可修復後重跑；需要整體還原時，依驗證過的資料庫備份還原至隔離資料庫，評估資料損失後再由管理員決定正式恢復。不可假設 migration 反向刪除安全。
+每個工具讀取 `AUTH_MIGRATION_DATABASE_URL`；由受信任的執行環境注入，不放入指令列或版本庫。失敗即停止，不執行下一步；保留錯誤與 transaction 狀態，檢查已完成的版本及結構。各工具的 transaction 彼此獨立。後續工具失敗不會自動撤銷前面已提交的 migration。維護窗口中可修復後重跑；需要整體還原時，依驗證過的資料庫備份還原至隔離資料庫，評估資料損失後再由管理員決定正式恢復。不可假設 migration 反向刪除安全。
 
 目前正式服務的 `EnvironmentFiles` 查詢沒有輸出，因此不能假設 systemd 使用 `EnvironmentFile` 或直接採用本機 `.env` 啟動方式。管理員應先私下審查 service unit、drop-in 與實際啟動包裝程式，僅回報載入機制、檔案路徑及權限，不輸出任何變數值；確認後才制定並在隔離環境驗證 migration 身分與連線的注入命令。**目前不提供可直接執行的正式 migration 命令。**
 
 上述命令需要 migration 身分具備 PostgreSQL DDL 權限；若正式服務帳號只具備 DML 權限，使用另行審查的短期管理身分與受限環境，不授予服務或 CI 長期 DDL 權限。systemd journal 和備份均需限制存取，不記錄環境變數。現有自動 pipeline 會接續啟動新服務，並無人工 migration 暫停點；候選 release 的安全預建及維護窗口交接必須另行驗證，未確認前不可啟用 CD。
 
-三項 schema 新增是非破壞性，但舊版的認證／分享行為不安全；為取得一致備份和避免雙版本同時寫入，三項均在停止正式服務後執行。新程式部署後舊瀏覽器必須重新登入；舊 JWT 不能當新版 Session 使用。舊分享連結新版一律拒絕。更換金鑰前先規劃所有服務及使用者登出影響，不得輸出或複製實際秘密。
+四項 schema 新增是非破壞性，但舊版的認證／分享行為不安全；為取得一致備份和避免雙版本同時寫入，四項均在停止正式服務後執行。新程式部署後舊瀏覽器必須重新登入；舊 JWT 不能當新版 Session 使用。舊分享連結新版一律拒絕。更換金鑰前先規劃所有服務及使用者登出影響，不得輸出或複製實際秘密。
 
 ## 正式設定與驗證
 

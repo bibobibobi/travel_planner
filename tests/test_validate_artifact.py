@@ -29,6 +29,7 @@ def valid_files():
         "app.py": b"app", "auth_backend.py": b"auth", "websocket_worker.py": b"worker",
         "scripts/migrate_auth.py": b"migration", "scripts/migrate_expense_rates.py": b"migration",
         "scripts/migrate_trip_invitations.py": b"migration",
+        "scripts/migrate_pending_map.py": b"migration",
         "requirements.txt": b"flask", "requirements-prod.txt": b"gunicorn",
         "REVISION": (SHA + "\n").encode(), "dist/index.html": b"<html>",
         "dist/assets/app.js": b"console.log(1)", "dist/assets/style.css": b"body{}",
