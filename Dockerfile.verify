@@ -21,5 +21,5 @@ RUN chmod 0644 *.py *.txt scripts/*.py tests/*.py verify/*.py deploy/server/* .g
 USER verifier
 ENV DATABASE_URL=sqlite://
 # Fail during the build if the allowlist omits an application or migration module.
-RUN python -c "import app, websocket_worker; from scripts import migrate_auth, migrate_expense_rates, migrate_trip_invitations, migrate_pending_map"
+RUN python -c "import app, websocket_worker; from scripts import migrate_auth, migrate_expense_rates, migrate_trip_invitations; from scripts.migrate_pending_map import migrate_release"
 CMD ["python", "verify/websocket_smoke.py"]

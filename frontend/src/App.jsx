@@ -7,10 +7,11 @@ import { apiFetch, authClient } from './authClient'
 import { getDefaultTripDay, getTripDayForDate, getTripDays, toLocalDateInputValue } from './dateUtils'
 // 💡 新增引入 socket.io-client
 import { io } from 'socket.io-client'
-import { ArrowLeftRight, Bed, Bookmark, Bot, CalendarDays, Car, Check, ChevronDown, ChevronRight, ChevronUp, Clock3, Ellipsis, Eye, Image as ImageIcon, Languages, Link, MapPin, Plane, ReceiptText, ShoppingBag, ShoppingCart, Sparkles, StickyNote, UserMinus, Users, Utensils, Wallet, X } from 'lucide-react'
+import { ArrowLeftRight, Bed, Bookmark, Bot, CalendarDays, Car, Check, ChevronDown, ChevronRight, ChevronUp, Clock3, Ellipsis, Eye, Image as ImageIcon, Languages, Link, MapPin, Plane, ReceiptText, ShoppingBag, ShoppingCart, Smartphone, Sparkles, StickyNote, UserMinus, Users, Utensils, Wallet, X } from 'lucide-react'
 import { parseReceiptDescription, receiptTitle } from './receiptUtils'
 import './App.css'
 import TranslationPage from './TranslationPage'
+import IOSShortcut from './IOSShortcut'
 import useTranslation from './useTranslation'
 
 // Touch may long-press the card. The time label remains the native mouse and
@@ -273,6 +274,7 @@ function App() {
   const loadedRef = useRef({})
   const [currentTrip, setCurrentTrip] = useState(null)
   const [translationOpen, setTranslationOpen] = useState(false)
+  const [shortcutOpen, setShortcutOpen] = useState(false)
   const translation = useTranslation()
   const clearTranslation = translation.clear
   const [editingLobbyTripId, setEditingLobbyTripId] = useState(null)
@@ -464,6 +466,7 @@ function App() {
     lifecycleRef.current.session++;
     clearTranslation();
     setTranslationOpen(false);
+    setShortcutOpen(false);
     invalidateTrip();
     setTrips([]);
     lobbyLoadedRef.current = false;
@@ -1320,6 +1323,10 @@ function App() {
     return <>{requestError && <div role="alert">{requestError} <button type="button" onClick={() => setRequestError('')}>關閉</button></div>}<Auth onLoginSuccess={() => { invalidateSession(); setRequestError(''); setToken(authClient.getToken()); setIsLoggedIn(true); setAuthStatus('authenticated'); }} /></>;
   }
 
+  if (!currentTrip && shortcutOpen) {
+    return <IOSShortcut trips={trips} apiBase={API_BASE} onBack={() => setShortcutOpen(false)} />;
+  }
+
   if (!currentTrip && translationOpen) {
     return <TranslationPage session={translation} onBack={() => setTranslationOpen(false)} />;
   }
@@ -1331,16 +1338,21 @@ function App() {
 
           {requestError && <div role="alert">{requestError} <button type="button" onClick={() => setRequestError('')}>關閉</button></div>}
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '30px' }}>
-            <h1 style={{ margin: 0, color: '#1a365d', fontSize: '1.8em', fontWeight: 600 }}><Plane aria-hidden="true" /> 旅遊大廳</h1>
+          <div className="lobby-heading">
+            <h1><Plane aria-hidden="true" /> 旅遊大廳</h1>
             <button onClick={handleLogout} style={{ padding: '8px 16px', backgroundColor: '#f56565', color: 'white', borderRadius: '8px', border: 'none', cursor: 'pointer', fontWeight: 600, fontSize: '15px' }}>登出</button>
           </div>
 
-          <button className="translation-entry" onClick={() => setTranslationOpen(true)}>
-            <Languages aria-hidden="true" /> 旅行翻譯
-            <small>{translation.busy ? '翻譯中…' : translation.data ? '查看結果' : '商品・菜單'}</small>
-            <ChevronRight aria-hidden="true" />
-          </button>
+          <div className="lobby-features">
+            <button onClick={() => setTranslationOpen(true)}>
+              <Languages aria-hidden="true" /> 旅行翻譯
+              {translation.busy && <span role="status">翻譯中…</span>}
+              {!translation.busy && translation.data && <span>查看結果</span>}
+            </button>
+            <button onClick={() => setShortcutOpen(true)}>
+              <Smartphone aria-hidden="true" /> iOS 捷徑
+            </button>
+          </div>
           <div style={{ backgroundColor: '#f8fafc', padding: '20px', borderRadius: '12px', marginBottom: '30px', border: '1px solid #e2e8f0', boxSizing: 'border-box' }}>
             <h3 style={{ marginTop: 0, color: '#2b6cb0', fontWeight: 600 }}>建立新行程</h3>
             <form onSubmit={handleCreateTrip} style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>

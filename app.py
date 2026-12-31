@@ -20,7 +20,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import ClassVar, Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 import httpx
 from dotenv import load_dotenv
@@ -55,7 +55,7 @@ from pydantic import (
 )
 
 # ====== 💡 新增：用來產生分享安全代碼的加密工具 ======
-from sqlalchemy import text
+from sqlalchemy import func, inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 
 # 💡 密碼加密與 JWT 套件
@@ -252,6 +252,24 @@ class ItineraryItem(db.Model):
     map_url = db.Column(db.Text, nullable=True)
     pending_map_token = db.Column(db.String(32), nullable=True)
     category = db.Column(db.String(50), default='景點')
+
+class IOSShortcut(db.Model):
+    __tablename__ = 'ios_shortcut'
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'), primary_key=True)
+    token_hash = db.Column(db.String(64), unique=True)
+    default_trip_id = db.Column(db.Integer, db.ForeignKey('trip.id', ondelete='SET NULL'))
+
+
+class IOSShortcutRequest(db.Model):
+    __tablename__ = 'ios_shortcut_request'
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'), primary_key=True)
+    request_id = db.Column(db.String(64), primary_key=True)
+    payload_hash = db.Column(db.String(64), nullable=False)
+    trip_id = db.Column(db.Integer, nullable=False)
+    day_number = db.Column(db.Integer, nullable=False)
+    item_id = db.Column(db.Integer, nullable=False)
+    created_at = db.Column(db.BigInteger, nullable=False)
+
 
 class Expense(db.Model):
     __tablename__ = 'expense'
@@ -1399,6 +1417,9 @@ def modify_trip(trip_id):
                 trip_id=trip_id, user_id=current_user_id
             ).first()
             if is_owner:
+                # SQLite installations may have foreign key enforcement disabled.
+                if db.engine.dialect.name == 'sqlite' and inspect(db.session.connection()).has_table('ios_shortcut'):
+                    IOSShortcut.query.filter_by(default_trip_id=trip_id).update({'default_trip_id': None})
                 db.session.delete(trip)
             elif share_record:
                 TripInvitation.query.filter_by(trip_id=trip_id, used_at=None, revoked_at=None).update(
@@ -1560,17 +1581,32 @@ def resolve_map(item_id):
             map_slots.release()
 
 
-def lock_itinerary_trips(trip_ids):
-    # Share the lock order of role changes and trip deletion. SQLite ignores FOR UPDATE.
+def begin_itinerary_write():
+    # SQLite ignores FOR UPDATE.
     if db.engine.dialect.name == 'sqlite':
         db.session.execute(text('BEGIN IMMEDIATE'))
+
+
+def lock_editable_trip(trip_id, user):
+    # Share the lock order of role changes and trip deletion.
+    trip = db.session.get(Trip, trip_id, with_for_update=True, populate_existing=True)
+    if trip and has_trip_access(trip_id, user, require_editor=True):
+        return trip
+    return None
+
+
+def lock_active_session():
+    begin_itinerary_write()
     user = get_jwt_identity()
     session = db.session.get(AuthSession, get_jwt()['sid'], with_for_update=True, populate_existing=True)
-    if not session or not valid_auth_session(session.id, user):
+    return bool(session and valid_auth_session(session.id, user))
+
+
+def lock_itinerary_trips(trip_ids):
+    if not lock_active_session():
         return jsonify(error='unauthorized'), 401
     for trip_id in sorted(trip_ids):
-        db.session.get(Trip, trip_id, with_for_update=True, populate_existing=True)
-        if not has_trip_access(trip_id, user, require_editor=True):
+        if not lock_editable_trip(trip_id, get_jwt_identity()):
             return jsonify(error='forbidden'), 403
     return None
 
@@ -1580,6 +1616,23 @@ def itinerary_name(content, map_url):
     if isinstance(content, str) and len(content) > 100 and content == map_url:
         return ''
     return content
+
+
+def insert_itinerary_item(data, name):
+    item = ItineraryItem(
+        trip_id=data['trip_id'], day_number=data.get('day_number', 1), order_index=data.get('order_index', 0),
+        place_name=name, start_time=data.get('start_time'), memo=data.get('memo'),
+        map_url=data.get('map_url'), category=data.get('category', '景點'),
+    )
+    if item.map_url and (name or item.map_url) == item.map_url:
+        try:
+            if map_target(item.map_url) is not None:
+                item.pending_map_token = uuid.uuid4().hex
+        except ValueError:
+            pass  # Keep ordinary links editable without scheduling a lookup.
+    db.session.add(item)
+    db.session.flush()
+    return item
 
 
 @api.route('/api/items', methods=['GET', 'POST'])
@@ -1594,19 +1647,7 @@ def handle_items():
         name = itinerary_name(data.get('content'), data.get('map_url'))
         if isinstance(name, str) and len(name) > 100:
             return jsonify(error='行程名稱最多 100 字'), 422
-        new_item = ItineraryItem(
-            trip_id=trip_id, day_number=data.get('day_number', 1), order_index=data.get('order_index', 0),
-            place_name=name, start_time=data.get('start_time'), memo=data.get('memo'),
-            map_url=data.get('map_url'), category=data.get('category', '景點'),
-        )
-        if new_item.map_url and (name or new_item.map_url) == new_item.map_url:
-            try:
-                if map_target(new_item.map_url) is not None:
-                    new_item.pending_map_token = uuid.uuid4().hex
-            except ValueError:
-                pass  # Keep ordinary links editable without scheduling a lookup.
-        db.session.add(new_item)
-        db.session.flush()
+        new_item = insert_itinerary_item(data, name)
         result = {"status": "success", "id": str(new_item.id)}
         if new_item.pending_map_token:
             result['pending_map_token'] = new_item.pending_map_token
@@ -1669,6 +1710,276 @@ def modify_item(item_id):
     # 💡 推播更新
     emit_trip_update('itinerary_updated', {'action': 'update'}, trip_id)
     return jsonify({"status": "success"})
+
+
+def shortcut_error(message, status=422):
+    return jsonify(ok=False, message=message), status
+
+
+@api.after_request
+def protect_shortcut_response(response):
+    if request.path.startswith('/api/ios-shortcut/'):
+        response.cache_control.no_store = True
+    return response
+
+
+@api.route('/api/ios-shortcut/settings', methods=['GET', 'PUT', 'POST', 'DELETE'])
+@jwt_required()
+def shortcut_settings():
+    user_id = int(get_jwt_identity())
+    if request.method != 'GET' and not lock_active_session():
+        return shortcut_error('請重新登入', 401)
+    if not db.session.get(User, user_id, with_for_update=request.method != 'GET'):
+        return shortcut_error('帳號不存在', 401)
+    settings = db.session.get(IOSShortcut, user_id)
+    if not settings:
+        settings = IOSShortcut(user_id=user_id)
+    result = {}
+    if request.method == 'PUT':
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or 'trip_id' not in data:
+            return shortcut_error('請選擇預設旅程')
+        trip_id = socket_trip_id(data)
+        if data['trip_id'] is not None and (not trip_id or not lock_editable_trip(trip_id, user_id)):
+            return shortcut_error('請重新選擇可編輯的旅程', 403)
+        settings.default_trip_id = trip_id
+    elif request.method == 'POST':
+        token = 'ios_' + secrets.token_urlsafe(32)
+        settings.token_hash = hashlib.sha256(token.encode()).hexdigest()
+        result['token'] = token
+    elif request.method == 'DELETE':
+        settings.token_hash = None
+
+    default = settings.default_trip_id
+    result.update(active=bool(settings.token_hash), trip_id=default,
+                  available=bool(default and has_trip_access(default, user_id, require_editor=True)))
+    if request.method != 'GET':
+        db.session.add(settings)
+        db.session.commit()
+    return jsonify(result)
+
+
+def shortcut_account(*, writing=False):
+    header = request.headers.get('Authorization', '')
+    if not re.fullmatch(r'Bearer ios_[A-Za-z0-9_-]{43}', header):
+        return None
+    digest = hashlib.sha256(header[7:].encode()).hexdigest()
+    if writing:
+        begin_itinerary_write()
+    user_id = db.session.query(User.id).join(IOSShortcut).filter(IOSShortcut.token_hash == digest).scalar()
+    if not user_id:
+        return None
+    # Serialize requests and credential changes, then check the token again after waiting.
+    if writing and not db.session.get(User, user_id, with_for_update=True):
+        return None
+    settings = db.session.get(IOSShortcut, user_id)
+    return settings if settings and settings.token_hash == digest else None
+
+
+@api.get('/api/ios-shortcut/trips')
+def shortcut_trips():
+    settings = shortcut_account()
+    if not settings:
+        return shortcut_error('請在旅遊大廳重新建立捷徑憑證', 401)
+    shared = db.session.query(TripShare.trip_id).filter_by(user_id=settings.user_id, role='editor')
+    trips = Trip.query.filter((Trip.user_id == settings.user_id) | Trip.id.in_(shared)).order_by(
+        Trip.start_date, Trip.id)
+    choices = []
+    for trip in trips:
+        title = ' '.join(trip.title.split())
+        choices.append(f'{trip.id}｜{title}｜{trip.start_date}～{trip.end_date}')
+    if not choices:
+        return shortcut_error('目前沒有可編輯的旅程', 403)
+    return jsonify(ok=True, trips=choices)
+
+
+def shortcut_duration(trip):
+    duration = (trip.end_date - trip.start_date).days + 1
+    return duration if 1 <= duration <= 3660 else 0
+
+
+@api.get('/api/ios-shortcut/trips/<int:trip_id>/days')
+def shortcut_days(trip_id):
+    settings = shortcut_account()
+    if not settings:
+        return shortcut_error('請在旅遊大廳重新建立捷徑憑證', 401)
+    if not socket_trip_id({'trip_id': trip_id}) or not has_trip_access(trip_id, settings.user_id, True):
+        return shortcut_error('旅程已刪除或無編輯權限', 403)
+    trip = db.session.get(Trip, trip_id)
+    duration = shortcut_duration(trip)
+    if not duration:
+        return shortcut_error('請檢查旅程日期')
+    days = ['願望清單'] + [str(trip.start_date + timedelta(days=n)) for n in range(duration)]
+    return jsonify(ok=True, days=days)
+
+
+# Google Maps can append a Japanese street address to the title in its q parameter.
+# Require all address components before trimming anything from the display name.
+JAPANESE_MAP_ADDRESS = re.compile(
+    r'(?:[,，]\s*|\s+)\d{1,4}-\d{1,4}(?:-\d{1,4})?\s+'
+    r"[A-Za-z][A-Za-z .'-]*[,，]\s*[A-Za-z][A-Za-z .'-]*\s+Ward[,，]\s*"
+    r"[A-Za-z][A-Za-z .'-]*[,，]\s*"
+    r'\d{3}-\d{4}\s*(?:日本|Japan)$',
+    re.IGNORECASE,
+)
+
+
+def shortcut_display_name(name):
+    address = JAPANESE_MAP_ADDRESS.search(name)
+    if address:
+        title = name[:address.start()].strip()
+        if title and any(char.isalpha() for char in title):
+            return title
+    return name
+
+
+def shortcut_map_name(url):
+    parts = urlsplit(url)
+    match = re.match(r'/maps/(?:place|search)/([^/]+)', parts.path)
+    params = parse_qs(parts.query)
+    name = unquote(match[1].replace('+', ' ')) if match else (params.get('query') or params.get('q') or [''])[0]
+    name = name.strip()
+    if (not name or re.search(r'[\x00-\x1f]', name)
+            or re.match(r'@|place_id:|0x[\da-f]+:|[+-]?\d+(?:\.\d+)?\s*,\s*[+-]?\d', name, re.IGNORECASE)):
+        return None
+    name = shortcut_display_name(name)
+    return name if len(name) <= 100 else None
+
+
+def shortcut_place(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 8192 or '\0' in value:
+        raise ValueError
+    value = value.strip()
+    links = re.findall(r'https?://[^\s<>"]+', value, re.IGNORECASE)
+    if not links:
+        name = shortcut_display_name(value)
+        if len(name) > 100 or re.search(r'[\x00-\x1f]|://|^(?:[a-z][a-z\d+.-]*:|//|www\.|maps\.app\.goo\.gl/)', value, re.IGNORECASE):
+            raise ValueError
+        return name, 'https://www.google.com/maps/search/?' + urlencode({'api': 1, 'query': value})
+    if len(links) != 1:
+        raise ValueError
+    url = links[0]
+    if re.search(r'%0[\da-f]|%1[\da-f]', url, re.IGNORECASE):
+        raise ValueError
+    if map_target(url) is not None:
+        return itinerary_name(url, url), url
+    return shortcut_map_name(url) or itinerary_name(url, url), url
+
+
+def resolve_shortcut_map(flask_app, *, user_id, token_hash, trip_id, item_id, url, pending_token):
+    try:
+        with flask_app.app_context():
+            with network_deadline(4):
+                target = expand_map_url(url, time.monotonic() + 4)
+            name = shortcut_map_name(target)
+            if not name:
+                return
+            begin_itinerary_write()
+            if not db.session.get(User, user_id, with_for_update=True):
+                return
+            settings = db.session.get(IOSShortcut, user_id)
+            if not settings or settings.token_hash != token_hash or not lock_editable_trip(trip_id, user_id):
+                return
+            item = db.session.get(ItineraryItem, item_id, with_for_update=True)
+            if not item or item.trip_id != trip_id or not pending_map(item, url, {'pending_map_token': pending_token}):
+                return
+            item.place_name = name
+            item.map_url = target
+            item.pending_map_token = None
+            db.session.commit()
+            emit_trip_update('itinerary_updated', {'action': 'update'}, trip_id)
+    except Exception:  # noqa: BLE001 -- background failure must preserve the original link
+        flask_app.logger.warning('Shortcut map resolution failed')
+    finally:
+        map_slots.release()
+
+
+def schedule_shortcut_map(**job):
+    if not map_slots.acquire(blocking=False):
+        return
+    try:
+        start = socketio.start_background_task if current_app.config['SOCKETIO_ASYNC_MODE'] == 'gevent' else map_workers.submit
+        start(resolve_shortcut_map, current_app._get_current_object(), **job)
+    except RuntimeError:
+        map_slots.release()
+        current_app.logger.warning('Shortcut map worker unavailable')
+
+
+@api.post('/api/ios-shortcut/items')
+def shortcut_add_item():
+    settings = shortcut_account(writing=True)
+    if not settings:
+        return shortcut_error('請在旅遊大廳重新建立捷徑憑證', 401)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get('mode') not in ('quick', 'selected'):
+        return shortcut_error('請指定新增模式')
+    quick = data['mode'] == 'quick'
+    if quick and ('trip_id' in data or 'date' in data):
+        return shortcut_error('快速收藏只使用預設旅程')
+    trip_id = settings.default_trip_id if quick else socket_trip_id(data)
+    if not trip_id:
+        return shortcut_error('請先在旅遊大廳設定預設旅程' if quick else '請選擇旅程', 409)
+    user_id = settings.user_id
+    trip = lock_editable_trip(trip_id, user_id)
+    if not trip:
+        return shortcut_error('旅程已刪除或無編輯權限，請重新選擇', 403)
+    if not quick and not shortcut_duration(trip):
+        return shortcut_error('請檢查旅程日期')
+    destination = '願望清單' if quick else data.get('date')
+    day = 0
+    if destination != '願望清單':
+        try:
+            date = datetime.strptime(destination, '%Y-%m-%d').date()
+        except (ValueError, TypeError):
+            return shortcut_error('請選擇有效日期或願望清單')
+        if str(date) != destination or not trip.start_date <= date <= trip.end_date:
+            return shortcut_error('日期超出旅程範圍，請重新選擇')
+        day = (date - trip.start_date).days + 1
+    try:
+        name, url = shortcut_place(data.get('input'))
+    except ValueError:
+        return shortcut_error('請分享一個 Google Maps 連結或最多 100 字的地點名稱')
+
+    payload = json.dumps([data['mode'], trip_id, destination, url], ensure_ascii=False)
+    payload_hash = hashlib.sha256(payload.encode()).hexdigest()
+    # A retry must not silently switch destinations if the default changed.
+    automatic_key = hashlib.sha256(f'quick:{url}'.encode()).hexdigest() if quick else payload_hash
+    key = data.get('request_id', automatic_key)
+    if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', key):
+        return shortcut_error('請求識別碼無效')
+    now = int(time.time())
+    receipts = IOSShortcutRequest.query.filter_by(user_id=user_id)
+    receipts.filter(IOSShortcutRequest.created_at <= now - 86400).delete()
+    previous = db.session.get(IOSShortcutRequest, (user_id, key))
+    if previous:
+        if quick and previous.trip_id != trip_id:
+            return shortcut_error('預設旅程已變更，請改用指定行程', 409)
+        if previous.payload_hash != payload_hash:
+            return shortcut_error('請求識別碼已用於其他景點', 409)
+        # The deletion trigger invalidates the receipt even while 79ab285 is running.
+        item_id = previous.item_id
+        if item_id <= 0 or not ItineraryItem.query.filter_by(id=item_id, trip_id=trip_id).first():
+            return shortcut_error('無法確認先前新增的景點，請先查看行程', 409)
+        db.session.commit()
+        return jsonify(ok=True, duplicate=True, item_id=item_id, message='已收藏過，未重複新增')
+
+    order = db.session.query(func.max(ItineraryItem.order_index)).filter_by(
+        trip_id=trip_id, day_number=day).scalar()
+    item = insert_itinerary_item({'trip_id': trip_id, 'day_number': day, 'map_url': url,
+                                  'order_index': 0 if order is None else order + 1}, name)
+    item_id = item.id
+    token = item.pending_map_token
+    token_hash = settings.token_hash
+    db.session.add(IOSShortcutRequest(user_id=user_id, request_id=key, payload_hash=payload_hash,
+                                      trip_id=trip_id, day_number=day, item_id=item_id, created_at=now))
+    message = f'已加入 {trip.title} · {destination}'
+    db.session.commit()
+    emit_trip_update('itinerary_updated', {'action': 'add'}, trip_id)
+    if token:
+        schedule_shortcut_map(user_id=user_id, token_hash=token_hash, trip_id=trip_id,
+                              item_id=item_id, url=url, pending_token=token)
+    return jsonify(ok=True, duplicate=False, item_id=item_id, message=message), 201
+
 
 @api.route('/api/items/reorder', methods=['PUT'])
 @jwt_required()
@@ -1921,6 +2232,8 @@ def create_app(test_config=None):
     @flask_app.errorhandler(SQLAlchemyError)
     def database_unavailable(_error):
         db.session.rollback()
+        if request.path.startswith('/api/ios-shortcut/'):
+            return shortcut_error('服務暫時無法使用，請稍後重試', 503)
         return jsonify(error='database_unavailable'), 503
     try:
         socketio.init_app(
@@ -1952,20 +2265,21 @@ def create_app(test_config=None):
 app = create_app()
 
 def initialize_local_database(flask_app):
-    """Create only base tables and apply the verified auth migration locally."""
+    """Create only base tables and apply the same migrations as the release tools."""
     from scripts.migrate_auth import migrate
     from scripts.migrate_expense_rates import migrate_expense_rates
-    from scripts.migrate_pending_map import migrate_pending_map
+    from scripts.migrate_pending_map import migrate_release
     from scripts.migrate_trip_invitations import migrate_trip_invitations
 
     with flask_app.app_context():
         base_tables = [table for table in db.metadata.sorted_tables
-                       if table.name not in ('auth_session', 'refresh_token', 'trip_invitation')]
+                       if table.name not in ('auth_session', 'refresh_token', 'trip_invitation',
+                                             'ios_shortcut', 'ios_shortcut_request')]
         db.metadata.create_all(bind=db.engine, tables=base_tables)
         migrate(db.engine)
         migrate_expense_rates(db.engine)
         migrate_trip_invitations(db.engine)
-        migrate_pending_map(db.engine)
+        migrate_release(db.engine)
 
 
 if __name__ == '__main__':
