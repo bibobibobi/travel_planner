@@ -87,10 +87,32 @@ ns['db'].create_all()
     assert not inspect(engine).has_table('trip_invitation')
     migrate_trip_invitations.migrate_trip_invitations(engine)
     migrate_pending_map.migrate_pending_map(engine)
+    original_protection = migrate_pending_map.protect_shortcut_receipts
+
+    def fail_after_shortcut_ddl(connection, *, upgrading):
+        original_protection(connection, upgrading=upgrading)
+        raise ValueError('forced shortcut failure')
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(migrate_pending_map, 'protect_shortcut_receipts', fail_after_shortcut_ddl)
+        with pytest.raises(ValueError, match='forced shortcut failure'):
+            migrate_pending_map.migrate_release(engine)
+    assert not any(name.startswith('ios_shortcut') for name in inspect(engine).get_table_names())
+    migrate_pending_map.migrate_release(engine)
+    with engine.begin() as connection:
+        connection.execute(migrate_pending_map.shortcut.insert().values(
+            user_id=1, default_trip_id=1, token_hash='a' * 64))
+        connection.execute(migrate_pending_map.shortcut_request.insert().values(
+            user_id=1, request_id='repeat', payload_hash='b' * 64, trip_id=1,
+            day_number=1, item_id=1, created_at=2147483648))
     for migrate in (migrate_auth.migrate, migrate_expense_rates.migrate_expense_rates,
-                    migrate_trip_invitations.migrate_trip_invitations, migrate_pending_map.migrate_pending_map):
+                    migrate_trip_invitations.migrate_trip_invitations, migrate_pending_map.migrate_release):
         migrate(engine)
     with engine.connect() as connection:
+        assert connection.execute(text('SELECT version FROM ios_shortcut_schema_version')).scalar_one() == 2
+        assert connection.execute(text('SELECT version FROM pending_map_schema_version')).scalar_one() == 1
+        assert connection.execute(text('SELECT default_trip_id FROM ios_shortcut')).scalar_one() == 1
+        assert connection.execute(text('SELECT created_at FROM ios_shortcut_request')).scalar_one() == 2147483648
         assert connection.execute(text('SELECT count(*) FROM users')).scalar_one() == 2
         assert connection.execute(text('SELECT budget FROM trip')).scalar_one() == 123
         assert connection.execute(text('SELECT role FROM trip_shares')).scalar_one() == 'viewer'

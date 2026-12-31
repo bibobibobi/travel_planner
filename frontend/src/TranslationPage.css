@@ -1,4 +1,4 @@
-.translation-entry, .translation button, .translation .tr-picker {
+.translation button, .translation .tr-picker {
   display: inline-flex;
   justify-content: center;
   align-items: center;
@@ -14,15 +14,6 @@
   font-weight: 600;
   cursor: pointer;
 }
-.translation-entry {
-  width: 100%;
-  margin-bottom: 20px;
-  padding: 14px;
-  color: #205b91;
-  border: 1px solid #bee3f8;
-  background: #ebf8ff;
-}
-.translation-entry small { margin-left: auto; font-weight: 500; }
 .translation {
   flex: 1;
   text-align: left;
@@ -46,7 +37,7 @@
 .translation :is(h1, h2, h3) { font: 700 20px/1.35 var(--sans); color: #1a365d; margin: 0; letter-spacing: normal; }
 .translation h3 { font-size: 18px; }
 .translation button:disabled, .tr-picker:has(:disabled) { opacity: .45; cursor: default; }
-.translation button:enabled:active, .translation-entry:active { background-color: #d9edf9; }
+.translation button:enabled:active { background-color: #d9edf9; }
 .tr-card {
   background: white;
   border-radius: 16px;
@@ -99,5 +90,4 @@
 @media (max-width: 350px) {
   .tr-photo img { width: 44px; height: 44px; }
   .tr-photo strong { padding: 0; text-align: center; }
-  .translation-entry { gap: 4px; padding: 10px 4px; font-size: 15px; }
 }

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
 import { readFileSync } from 'node:fs';
@@ -16,6 +16,99 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 function bootstrap() { fetch.mockResolvedValueOnce(reply(200, { csrf_token: 'csrf' })); }
+
+it('大廳的 iOS 捷徑只列出可編輯的旅程，憑證僅顯示一次並可撤銷', async () => {
+  const trips = [
+    { id: 1, title: '京都', role: 'owner', start_date: '2026-01-01' },
+    { id: 2, title: '東京', role: 'editor', start_date: '2026-01-01' },
+    { id: 3, title: '大阪', role: 'viewer', start_date: '2026-01-01' },
+  ]
+  const settings = { active: false, available: false, trip_id: null }
+  const token = 'test-only-shortcut-credential'
+  const writeText = vi.fn()
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  onTestFinished(() => {
+    confirm.mockRestore()
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard)
+    else delete navigator.clipboard
+  })
+  fetch.mockImplementation(async (url, options = {}) => {
+    if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' })
+    if (url.endsWith('/api/auth/refresh')) return reply(200, { access_token: 'valid' })
+    if (url.endsWith('/api/trips')) return reply(200, trips)
+    if (!url.endsWith('/ios-shortcut/settings')) return reply(200, [])
+    if (options.method === 'PUT') {
+      settings.trip_id = Number(JSON.parse(options.body).trip_id)
+      settings.available = Boolean(settings.trip_id)
+    }
+    if (options.method === 'POST') {
+      settings.active = true
+      return reply(200, { ...settings, token })
+    }
+    if (options.method === 'DELETE') settings.active = false
+    return reply(200, settings)
+  })
+  render(<App />)
+  const open = async () => fireEvent.click(await screen.findByRole('button', { name: 'iOS 捷徑' }))
+  await screen.findByText('京都')
+  await open()
+  const select = await screen.findByLabelText('快速收藏目的地')
+  expect(select.value).toBe('')
+  const quick = screen.getByRole('link', { name: '安裝捷徑：快速收藏' })
+  const selected = screen.getByRole('link', { name: '安裝捷徑：指定行程' })
+  expect(quick.href).toBe('https://www.icloud.com/shortcuts/75f5a13a8b2e4d0cb5a1ad819c0dd3a9')
+  expect(selected.href).toBe('https://www.icloud.com/shortcuts/edfc8e9908a24c40ad285a99b743acb5')
+  expect(quick.closest('section')).toBe(select.closest('section'))
+  expect(selected.closest('section')).not.toBe(select.closest('section'))
+  expect(screen.getByText('進階教學').parentElement.open).toBe(false)
+  fireEvent.click(screen.getByText('進階教學'))
+  expect(screen.getByText(/用「文字」（Text）/).textContent)
+    .toMatch(/文字.*\/trips\/.*旅程編號.*\/days.*取得 URL 內容.*GET.*授權標頭/)
+  expect([...select.options].map(option => option.value)).toEqual(['', '1', '2'])
+  fireEvent.change(select, { target: { value: '2' } })
+  fireEvent.click(screen.getByText('儲存設定'))
+  await screen.findByText('已儲存快速收藏目的地')
+  fireEvent.click(screen.getByText('建立憑證'))
+  await screen.findByText(token)
+  fireEvent.click(screen.getByText('複製憑證'))
+  await screen.findByText('已複製憑證')
+  expect(writeText).toHaveBeenCalledWith(token)
+  expect(JSON.stringify(localStorage)).not.toContain(token)
+  expect(JSON.stringify(sessionStorage)).not.toContain(token)
+  fireEvent.click(screen.getByLabelText('返回旅遊大廳'))
+  await open()
+  await screen.findByText('撤銷憑證')
+  expect(screen.queryByText(token)).toBeNull()
+  expect(screen.getByLabelText('快速收藏目的地').value).toBe('2')
+  fireEvent.click(screen.getByText('重新建立'))
+  await screen.findByText(token)
+  expect(confirm).toHaveBeenCalledOnce()
+  fireEvent.click(screen.getByText('撤銷憑證'))
+  await screen.findByText('已撤銷憑證')
+  expect(screen.queryByText('撤銷憑證')).toBeNull()
+  expect(screen.queryByText(token)).toBeNull()
+})
+
+it('捷徑目的地已不在可編輯清單時，阻止送出隱藏的旅程編號', async () => {
+  fetch.mockImplementation(async url => {
+    if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' })
+    if (url.endsWith('/api/auth/refresh')) return reply(200, { access_token: 'valid' })
+    if (url.endsWith('/api/trips')) return reply(200, [{ id: 1, title: '京都', role: 'owner' }])
+    if (url.endsWith('/ios-shortcut/settings')) return reply(200, { active: true, available: true, trip_id: 2 })
+    return reply(200, [])
+  })
+  render(<App />)
+  await screen.findByText('京都')
+  fireEvent.click(screen.getByRole('button', { name: 'iOS 捷徑' }))
+  const select = await screen.findByLabelText('快速收藏目的地')
+  expect(select.value).toBe('')
+  expect(screen.getByText('儲存設定').disabled).toBe(true)
+  expect(screen.getByRole('link', { name: '安裝捷徑：指定行程' }).href).toContain('edfc8e99')
+  fireEvent.change(select, { target: { value: '1' } })
+  expect(screen.getByText('儲存設定').disabled).toBe(false)
+})
 
 describe('登入初始化', () => {
   it('購物地點分組保留原項目順序，偏好可在重開時還原', async () => {
