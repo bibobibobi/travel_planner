@@ -762,13 +762,20 @@ describe('登入初始化', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
     expect(content.hidden).toBe(false);
     expect(screen.getByText('願望清單目前沒有項目。')).toBeTruthy();
-    items = [{ id: '91', day_number: 0, order_index: 0, content: '願望景點', category: '景點' }];
+    const short = 'https://maps.app.goo.gl/95HQ8ispTor1BkUGA?g_st=ic';
+    const title = '7-ELEVEN 京都八條通東店';
+    items = [{ id: '91', day_number: 0, order_index: 0, content: short, map_url: short, category: '景點' }];
     await waitFor(() => expect(handlers.itinerary_updated).toBeTypeOf('function'));
     act(() => handlers.itinerary_updated());
-    await screen.findByText('願望景點');
+    await screen.findByText(short);
+    items = [{ ...items[0], content: title }];
+    act(() => handlers.itinerary_updated({ action: 'update' }));
+    await screen.findByText(title);
+    expect(screen.queryByText(short)).toBeNull();
+    expect(screen.getByRole('link', { name: `開啟 ${title} 的地圖` }).getAttribute('href')).toBe(short);
     expect(toggle.textContent).toContain('願望清單 1');
     expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    const item = screen.getByText('願望景點').closest('[data-rfd-draggable-id]');
+    const item = screen.getByText(title).closest('[data-rfd-draggable-id]');
     expect(item.querySelector('[data-rfd-drag-handle-draggable-id]')).toBeTruthy();
     role = 'viewer'; act(() => handlers.members_updated({ trip_id: 1 }));
     await waitFor(() => expect(item.querySelector('[data-rfd-drag-handle-draggable-id]')).toBeNull());
@@ -780,7 +787,7 @@ describe('登入初始化', () => {
     expect(toggle.getAttribute('aria-expanded')).toBe('false');
     fireEvent.click(toggle);
     expect(content.hidden).toBe(false);
-    expect(screen.getByText('願望景點')).toBeTruthy();
+    expect(screen.getByText(title)).toBeTruthy();
   });
   it('擁有者可管理成員並直接複製邀請', async () => {
     const trip = { id: 1, title: '分享管理旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
@@ -1044,7 +1051,7 @@ describe('登入初始化', () => {
     }
     expect(fetch.mock.calls.some(([url]) => url.endsWith('/resolve-map'))).toBe(false);
   });
-  it.each(['完成', '舊版後端', '無 token 後端', '切換旅程', '手動修改', '逾時', '失敗', '登出', '換帳號', '撤銷權限'])('短網址先新增，背景%s後只更新仍有效的原始項目', async outcome => {
+  it.each(['完成', '識別碼解析', '舊版後端', '無 token 後端', '切換旅程', '手動修改', '逾時', '失敗', '登出', '換帳號', '撤銷權限'])('短網址先新增，背景%s後只更新仍有效的原始項目', async outcome => {
     const trip = { id: 1, title: '短網址旅程', start_date: '2026-01-01', end_date: '2026-01-02', role: 'owner' };
     let role = trip.role;
     const handlers = {};
@@ -1105,17 +1112,19 @@ describe('登入初始化', () => {
     }
     if (outcome === '逾時') timer.mock.calls.find(([, ms]) => ms === 5000)[0]();
     timer.mockRestore();
-    if (!['完成', '舊版後端', '無 token 後端', '失敗'].includes(outcome)) expect(signal.aborted).toBe(true);
+    if (!['完成', '識別碼解析', '舊版後端', '無 token 後端', '失敗'].includes(outcome)) expect(signal.aborted).toBe(true);
     const lookup = fetch.mock.calls.find(([url]) => url.endsWith('/resolve-map'));
     expect(JSON.parse(lookup[1].body)).toEqual({ url: short, ...token });
     const resolved = reply(200, { url: 'https://www.google.com/maps/place/Tokyo+Tower/' });
-    const replies = { 舊版後端: reply(404), 失敗: reply(422) };
+    const replies = { 舊版後端: reply(404), 失敗: reply(422),
+      識別碼解析: reply(200, { url: 'https://maps.google.com?ftid=0x1:0x2', name: '7-ELEVEN 京都八條通東店' }) };
     await act(async () => pending.resolve(replies[outcome] ?? resolved));
     const updates = fetch.mock.calls.filter(([url]) => url.endsWith('/api/items/1'));
-    expect(updates).toHaveLength(['完成', '無 token 後端'].includes(outcome) ? 1 : 0);
+    expect(updates).toHaveLength(['完成', '識別碼解析', '無 token 後端'].includes(outcome) ? 1 : 0);
     if (outcome === '舊版後端') expect(screen.getByText(short)).toBeTruthy();
     if (updates.length) expect(JSON.parse(updates[0][1].body)).toEqual({
-      content: 'Tokyo Tower', expected_map_url: short, map_url: 'https://www.google.com/maps/place/Tokyo+Tower/', ...token,
+      content: outcome === '識別碼解析' ? '7-ELEVEN 京都八條通東店' : 'Tokyo Tower',
+      expected_map_url: short, map_url: short, ...token,
     });
   });
   it('行程時間軸將觸控拖曳與滑動、地圖操作分流', async () => {
