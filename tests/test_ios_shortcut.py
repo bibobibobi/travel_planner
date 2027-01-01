@@ -1,3 +1,5 @@
+import io
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
@@ -22,7 +24,7 @@ from app import (
 )
 from scripts.migrate_pending_map import migrate_release
 
-pytest_plugins = ('test_websocket_rooms',)
+pytest_plugins = ('test_websocket_rooms', 'test_itinerary_maps')
 
 ROOT = '/api/ios-shortcut'
 SETTINGS = ROOT + '/settings'
@@ -70,6 +72,14 @@ def test_quick_requires_default_and_retries_are_atomic(app, client, account):
 
 
 @pytest.mark.parametrize(('source', 'expected'), [
+    ('〒599-8238 大阪府堺市中区土師町５丁５７ ローソン 堺土師町店', 'ローソン 堺土師町店'),
+    ('〒541-0059 大阪府大阪市中央区博労町１丁目９−４ ファミリーマート 博労町一丁目店',
+     'ファミリーマート 博労町一丁目店'),
+    ('〒601-8433 京都府京都市南区西九条東柳ノ内町１ リカーマウンテン近鉄十条店', 'リカーマウンテン近鉄十条店'),
+    ('〒600-8216 京都府京都市下京区東塩小路町９０１', '〒600-8216 京都府京都市下京区東塩小路町９０１'),
+    ('〒600-8216 京都府京都市下京区 7-ELEVEN 京都店', '〒600-8216 京都府京都市下京区 7-ELEVEN 京都店'),
+    ('〒600-8216 京都府京都市下京区東塩小路町９０１ 京都駅ビル 2F',
+     '〒600-8216 京都府京都市下京区東塩小路町９０１ 京都駅ビル 2F'),
     (OSAKA, '大阪城'),
     ('Zannen-ishi (The Regret Stone), ' + ADDRESS, 'Zannen-ishi (The Regret Stone)'),
     ('Cafe, 7-11 ' + ADDRESS, 'Cafe, 7-11'),
@@ -352,6 +362,90 @@ def test_permissions_and_socket_scope(client, room_setup):
                         json={'role': 'viewer'}).status_code == 200
     assert client.post(ADD, headers=editor, json=QUICK).status_code == 403
     assert not client.get(SETTINGS, headers=logins['editor']).json['available']
+
+
+@pytest.mark.parametrize(('mode', 'outcome'), [
+    ('quick', 'ok'), ('selected', 'ok'), ('quick', 'wrong_id'), ('quick', 'wrong_cid'),
+    ('quick', 'missing_title'), ('quick', 'bad_page'), ('quick', 'redirect'), ('quick', 'timeout'),
+    ('quick', 'oversize'), ('quick', 'invalid_id'), ('quick', 'private_dns'), ('quick', 'large_page'),
+    ('quick', 'no_space'), ('quick', 'partial_title'), ('quick', 'overlap'), ('selected', 'maps_path'),
+    ('manual', 'ok'),
+])
+def test_shortcut_id_only_redirect_keeps_original_and_notifies(client, room_setup, redirects, monkeypatch,
+                                                            mode, outcome):
+    trip = room_setup['trip']
+    owner = room_setup['headers']['owner']
+    socket = room_setup['sockets']['owner']
+    assert socket.emit('join_trip', {'trip_id': trip}, callback=True)['ok']
+    assert client.put(SETTINGS, headers=owner, json={'trip_id': trip}).status_code == 200
+    headers = issue(client, owner)
+    url = SHORT + '?g_st=com.apple.shortcuts'
+    ftid = '0x600108b2e4824afd:0x27187211eb6285b9'
+    title = '7-ELEVEN 京都八條通東店'
+    address = ['１６-16 Higashikujo Nishiiwamotocho', 'Minami Ward, Kyoto, 601-8005', '日本']
+    place = [ftid, title + ' ' + ', '.join(address),
+             [34.9841951, 135.763164], '2817126988209358265']
+    if outcome == 'no_space':
+        title = '八坂神社本殿'
+        address = ['625 Gionmachi Kitagawa', 'Higashiyama Ward, Kyoto, 605-0073', '日本']
+        place[1] = title + ', '.join(address)
+    if outcome == 'partial_title':
+        title = '7-ELEVEN'
+    if outcome == 'overlap':
+        title = 'Cafe'
+        address = ['16', '16 Main St']
+        place[1] = 'Cafe 16, 16 Main St'
+    if outcome == 'wrong_id':
+        place[0] = '0x1:0x2'
+    if outcome == 'wrong_cid':
+        place[3] = '0'
+    if outcome == 'missing_title':
+        title = ''
+    data = [None] * 21 + [[None, None, None, [place, title, address]]]
+    page = f'<script>initEmbed({json.dumps(data, ensure_ascii=False)});</script>'.encode()
+    if outcome == 'bad_page':
+        page = b'<title>Google Maps</title>'
+    if outcome == 'large_page':
+        page += b' ' * 99000
+    if outcome == 'oversize':
+        page += b' ' * 262144
+    dns, _, tls, reply = redirects
+    response = io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n' + page)
+    if outcome == 'redirect':
+        response = reply('https://127.0.0.1/')
+    if outcome == 'timeout':
+        response.read = Mock(side_effect=TimeoutError)
+    if outcome == 'invalid_id':
+        ftid = '0x1:0x2%26host=evil'
+    if outcome == 'private_dns':
+        dns.side_effect = [dns.return_value, [(2, 1, 6, '', ('127.0.0.1', 443))]]
+    base = 'https://www.google.com/maps' if outcome == 'maps_path' else 'https://maps.google.com'
+    tls.wrap_socket.return_value.makefile.side_effect = [reply(f'{base}?ftid={ftid}&entry=gps'), response]
+    if mode == 'manual':
+        created = client.post('/api/items', headers=owner, json={'trip_id': trip, 'content': url, 'map_url': url})
+        item = '/api/items/' + created.json['id']
+        token = created.json['pending_map_token']
+        result = client.post(item + '/resolve-map', headers=owner, json={'url': url, 'pending_map_token': token})
+        assert result.json['name'] == title
+        assert client.put(item, headers=owner, json={'content': result.json['name'], 'expected_map_url': url,
+                                                     'pending_map_token': token}).status_code == 200
+        rows = client.get(f'/api/items?trip_id={trip}', headers=owner).json
+        assert [(r['content'], r['map_url']) for r in rows] == [(title, url)]
+        return
+    payload = {'mode': mode, 'input': url}
+    if mode == 'selected':
+        payload.update(trip_id=trip, date='2026-01-02')
+    with ThreadPoolExecutor(1) as workers:
+        monkeypatch.setattr(travel, 'map_workers', workers)
+        assert client.post(ADD, headers=headers, json=payload).status_code == 201
+    rows = client.get(f'/api/items?trip_id={trip}', headers=owner).json
+    success = outcome in ('ok', 'large_page', 'no_space', 'maps_path')
+    assert [(r['content'], r['map_url']) for r in rows] == [(title if success else url, url)]
+    assert client.post(ADD, headers=headers, json=payload).json['duplicate']
+    assert [event['name'] for event in socket.get_received()] == ['itinerary_updated'] * (2 if success else 1)
+    assert dns.call_count == (1 if outcome == 'invalid_id' else 2)
+    if outcome not in ('invalid_id', 'private_dns'):
+        assert tls.wrap_socket.call_args.kwargs['server_hostname'] == 'www.google.com'
 
 
 @pytest.mark.parametrize('action', ['resolve', 'address', 'coordinates', 'timeout', 'manual', 'delete', 'revoke', 'downgrade'])

@@ -9,7 +9,7 @@ export function itineraryPlace(input) {
   try {
     const url = new URL(content)
     if (url.protocol !== 'https:' || url.username || url.password || url.port || /[\\\s]/.test(content) ||
-        content.split('/')[2]?.toLowerCase() !== url.hostname) return fallback
+        content.split(/[/?#]/)[2]?.toLowerCase() !== url.hostname) return fallback
     if ((url.hostname === 'maps.app.goo.gl' && /^\/[a-zA-Z0-9_-]+\/?$/.test(url.pathname)) ||
         (url.hostname === 'goo.gl' && /^\/maps\/[a-zA-Z0-9_-]+\/?$/.test(url.pathname))) {
       return { content, map_url: content, short: true }

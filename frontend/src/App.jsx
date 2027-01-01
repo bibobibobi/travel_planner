@@ -959,9 +959,11 @@ function App() {
       if (!isCurrent(snapshot) || signal.aborted || authClient.getToken() !== snapshot.token) return;
       if (typeof result.url !== 'string') return;
       const place = itineraryPlace(result.url);
-      if (!place.map_url || place.short || place.content === result.url) return;
+      if (!place.map_url || place.short) return;
+      const name = typeof result.name === 'string' ? result.name : place.content;
+      if (!name || name === result.url) return;
       const saved = await send('', 'PUT', {
-        content: place.content, expected_map_url: url, map_url: place.map_url, pending_map_token,
+        content: name, expected_map_url: url, map_url: url, pending_map_token,
       });
       if (saved.ok && isCurrent(snapshot) && !signal.aborted) fetchItems(currentTrip.id);
     } catch {

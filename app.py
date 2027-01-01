@@ -16,7 +16,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import ClassVar, Literal
@@ -1488,9 +1488,10 @@ def map_target(url):
     raise ValueError
 
 
-def map_redirect(parts, deadline):
+@contextmanager
+def map_response(host, path, deadline):
     # Pin the verified address, while authenticating the original TLS hostname.
-    addresses = socket.getaddrinfo(parts.hostname, 443, type=socket.SOCK_STREAM)
+    addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     if not addresses:
         raise ValueError
     for _, _, _, _, address in addresses:
@@ -1501,19 +1502,24 @@ def map_redirect(parts, deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError
-    connection = http.client.HTTPSConnection(parts.hostname, timeout=remaining)
+    connection = http.client.HTTPSConnection(host, timeout=remaining)
     with socket.socket(family, kind, proto) as raw:
         raw.settimeout(remaining)
         raw.connect(address)
-        connection.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=parts.hostname)
+        connection.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
         try:
-            connection.request('GET', parts.path, headers={'Connection': 'close'})
+            connection.request('GET', path, headers={'Connection': 'close'})
             with connection.getresponse() as response:
-                if response.status not in (301, 302, 303, 307, 308):
-                    raise ValueError
-                return response.getheader('Location')
+                yield response
         finally:
             connection.close()
+
+
+def map_redirect(parts, deadline):
+    with map_response(parts.hostname, parts.path, deadline) as response:
+        if response.status not in (301, 302, 303, 307, 308):
+            raise ValueError
+        return response.getheader('Location')
 
 
 def expand_map_url(url, deadline):
@@ -1527,6 +1533,11 @@ def expand_map_url(url, deadline):
     if map_target(url) is not None or time.monotonic() >= deadline:
         raise ValueError
     return url
+
+
+def resolve_map_details(url, deadline, label=None):
+    target = expand_map_url(url, deadline)
+    return target, shortcut_map_name(target, label) or map_embed_name(target, deadline) or label
 
 
 def pending_map(item, url, data):
@@ -1564,14 +1575,14 @@ def resolve_map(item_id):
             raise ValueError
         if current_app.config['SOCKETIO_ASYNC_MODE'] == 'gevent':
             with network_deadline(4):
-                resolved = expand_map_url(url, deadline)
+                resolved, name = resolve_map_details(url, deadline)
         else:
             # A stalled DNS resolver must not occupy a request thread or spawn unlimited jobs.
-            task = map_workers.submit(expand_map_url, url, deadline)
+            task = map_workers.submit(resolve_map_details, url, deadline)
             task.add_done_callback(lambda _: map_slots.release())
             release_slot = False
-            resolved = task.result(timeout=4)
-        return jsonify(url=resolved)
+            resolved, name = task.result(timeout=4)
+        return jsonify(url=resolved, name=name) if name else jsonify(url=resolved)
     except (TimeoutError, FutureTimeout):
         return jsonify(error='timeout'), 504
     except (ValueError, OSError, http.client.HTTPException):
@@ -1841,7 +1852,18 @@ MAP_COORDINATES = re.compile(
 )
 
 
+MAP_POSTAL_ADDRESS = re.compile(
+    r'^〒\d{3}-\d{4}\s+[^\s,，]+[都道府県][^\s,，]+[市区町村][^\s,，]*'
+    r'\d(?:丁目|丁)?(?:[−‐‑–－-]?\d+)*\s+(?P<title>.+)$'
+)
+
+
 def shortcut_display_name(name):
+    # Some Maps shares put the complete postal address before the business name.
+    postal = MAP_POSTAL_ADDRESS.fullmatch(name)
+    if (postal and any(c.isalpha() for c in postal['title'])
+            and not re.search(r'(?:ビル|階|[0-9０-９]F)$', postal['title'], re.IGNORECASE)):
+        return postal['title']
     separators = list(re.finditer(r'[,，]\s*', name))
     if not separators:
         return name
@@ -1940,12 +1962,51 @@ def shortcut_place(value):
     return name or itinerary_name(url, url), url
 
 
+MAP_EMBED_LIMIT = 256 * 1024
+
+
+def map_embed_name(target, deadline):
+    # Some iOS shares redirect to a feature ID without a place path or search text.
+    parts = urlsplit(target)
+    if parts.path not in ('', '/', '/maps', '/maps/') or parts.hostname not in MAP_HOSTS:
+        return None
+    ids = parse_qs(parts.query).get('ftid', [])
+    if len(ids) != 1 or not re.fullmatch(r'0x[\da-fA-F]{1,16}:0x[\da-fA-F]{1,16}', ids[0]):
+        return None
+    cid = str(int(ids[0].split(':')[1], 16))
+    # Fetch only Google's public embed document. Do not execute its scripts or follow redirects.
+    path = f'/maps/embed?origin=mfe&pb=!1m3!3m2!1m1!4s{cid}!3m1!1szh-TW!5m1!1szh-TW'
+    with map_response('www.google.com', path, deadline) as response:
+        if response.status != 200 or response.getheader('Content-Type', '').split(';')[0] != 'text/html':
+            return None
+        page = response.read(MAP_EMBED_LIMIT + 1)
+    if len(page) > MAP_EMBED_LIMIT or time.monotonic() >= deadline:
+        return None
+    # The embed payload is undocumented. Only accept a title paired with both requested IDs.
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(page.decode('utf-8').split('initEmbed(', 1)[1])
+        place, title, address = payload[21][3][:3]
+        if not isinstance(place, list) or place[0].lower() != ids[0].lower() or place[3] != cid:
+            return None
+        if not isinstance(title, str) or not isinstance(place[1], str) or not place[1].startswith(title):
+            return None
+        suffix = place[1][len(title):].lstrip(' ,，')
+        if suffix and (not isinstance(address, list) or not address or not any(c.isalpha() for c in address[0])
+                       or suffix not in (', '.join(address), ', '.join(address[:-1]) + address[-1])):
+            return None
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+    if 0 < len(title.strip()) <= 100 and not re.search(r'[\x00-\x1f\ufffd]', title):
+        return title.strip()
+    return None
+
+
 def resolve_shortcut_map(flask_app, *, user_id, token_hash, trip_id, item_id, url, pending_token, label=None):
     try:
         with flask_app.app_context():
             with network_deadline(4):
-                target = expand_map_url(url, time.monotonic() + 4)
-            name = shortcut_map_name(target, label) or label
+                deadline = time.monotonic() + 4
+                _, name = resolve_map_details(url, deadline, label)
             if not name:
                 return
             begin_itinerary_write()
