@@ -6,6 +6,8 @@
 備份不建立鎖檔。Release 模式會在持鎖時檢查 root 專用交易狀態，任何
 pending（包括 restart_uncertain）皆停止備份，不把當下 current 當健康版本。
 
+固定設定備份會包含 deployment-state 內的歷史、核准證據、預建保護及封存事件。history-pending.json 或 lifecycle-pending.json 存在時，guard 會阻擋備份。版本樹和原始套件仍保留於各自目錄，請另依 [LIFECYCLE.md](../server/LIFECYCLE.md) 核對。
+
 Release 的套件清單來自 root 管理的 `venv/BUILD-PACKAGES.txt`。固定 guard
 檢查所有祖先、檔案類型、root 擁有權、寫入權限、hardlink 和大小上限；
 備份不執行該 Release 的 Python、pip 或應用程式。舊版 baseline 工具只以

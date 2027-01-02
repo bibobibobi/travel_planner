@@ -107,6 +107,13 @@ def rejected(data, expected_type, message, revision=rev, checksum=digest):
     raise AssertionError('expected rejection')
 
 
+state_dir = root / 'deployment-state'
+state_dir.mkdir(mode=0o700)
+pending = state_dir / 'history-pending.json'
+pending.touch(mode=0o600)
+rejected(artifact, receiver.Rejected, 'pending history')
+assert not list(snapshots.iterdir())
+pending.unlink()
 rejected(artifact, receiver.Rejected, 'invalid header', revision='A' * 40)
 rejected(artifact, receiver.Rejected, 'not authorized', checksum='0' * 64)
 rejected(b'', receiver.ReceiveError, 'empty artifact')

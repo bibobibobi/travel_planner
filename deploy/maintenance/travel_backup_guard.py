@@ -53,6 +53,8 @@ def read_file(path, limit, *, root_only=False):
 def healthy_release():
     trusted(ROOT, directory=True)
     trusted(STATE.parent, directory=True, root_only=True)
+    if any(os.path.lexists(STATE.parent / name) for name in ('lifecycle-pending.json', 'history-pending.json')):
+        raise GuardError('pending release lifecycle transaction')
     state = json.loads(read_file(STATE, MAX_STATE, root_only=True))
     if (not isinstance(state, dict) or set(state) != {'current', 'previous', 'transaction'} or
             not isinstance(state['current'], str) or not SHA.fullmatch(state['current']) or

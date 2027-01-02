@@ -26,6 +26,8 @@ class PrepareTest(unittest.TestCase):
                   patch.object(pipeline.controller, 'current_revision', return_value=old),
                   patch.object(pipeline.controller, 'no_service_jobs', return_value=True),
                   patch.object(pipeline.controller, 'RELEASES', root),
+                  patch.object(pipeline.controller, 'STATE', root),
+                  patch.object(pipeline.lifecycle.capacity, 'ARCHIVE', root / 'archive'),
                   patch.object(pipeline.receiver, 'accept', return_value=(revision, digest)),
                   patch.object(pipeline.builder, 'build', return_value=(revision, digest)) as build,
                   patch.object(pipeline.controller, 'validate_release', return_value=digest),

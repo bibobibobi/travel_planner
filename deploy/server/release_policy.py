@@ -132,6 +132,8 @@ def process_start(pid):
 
 
 def check_transaction(revision):
+    if any(os.path.lexists(STATE_PATH.parent / name) for name in ('history-pending.json', 'lifecycle-pending.json')):
+        raise PolicyError('pending release lifecycle transaction')
     try:
         state = json.loads(read_root_file(STATE_PATH, 65536, private=True).decode('ascii'), object_pairs_hook=unique_object)
         if not isinstance(state, dict) or set(state) != {'current', 'previous', 'transaction'}:

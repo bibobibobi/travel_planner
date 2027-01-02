@@ -57,7 +57,10 @@ def validate_release(revision, *, allow_legacy=False):
     if not transaction.valid_revision(revision):
         raise DeploymentError('invalid revision')
     intake.trusted(RELEASES, directory=True)
-    root = RELEASES / revision
+    return validate_tree(RELEASES / revision, revision, allow_legacy=allow_legacy)
+
+
+def validate_tree(root, revision, *, allow_legacy=False):
     intake.trusted(root, directory=True)
     device = root.stat().st_dev
     required_links = {('.env',): str(ROOT / 'shared/.env'), ('uploads',): str(ROOT / 'shared/uploads')}
@@ -430,6 +433,7 @@ def maintenance_activate(revision):
     if state['transaction'] is not None or current_revision() != state['current']:
         raise DeploymentError('maintenance state is not clean')
     validate_release(revision)
+    store.invalidate_database()
     stop_and_confirm()
     require_loaded_guard()
     transaction.deploy(store, revision, switch, restart_and_check,

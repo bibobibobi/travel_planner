@@ -15,8 +15,15 @@ import time
 import uuid
 from pathlib import Path
 
+import deployment_transaction as tx
 import receive_artifact as intake
+import release_archive
+import release_capacity
 import release_tree
+from release_capacity import (
+    BuildError,
+    disk_bytes,
+)
 
 ROOT = Path('/opt/travel-app')
 RELEASES = ROOT / 'releases'
@@ -27,77 +34,15 @@ EXTRACTOR = ROOT / 'tools/extract_artifact.py'
 WORKER = Path('/usr/local/lib/travel-deploy/release_build_worker.py')
 BUILDER = 'travel-build'
 UNIT_PREFIX = 'travel-build'
-BUILD_BYTES = 600 * 1024 * 1024
-RELEASE_BYTES = 3 * 1024 * 1024 * 1024
-FREE_BYTES = 700 * 1024 * 1024
-
-
-class BuildError(RuntimeError):
-    pass
 
 
 class QuiescentFailure(BuildError):
     """The build failed after its cgroup was confirmed empty."""
 
 
-def disk_bytes(path):
-    """Measure disk usage with bounded retries for transient file removal."""
-    command = ['/usr/bin/du', '-sx', '-B1', '--', str(path)]
-
-    for attempt in range(3):
-        proc = subprocess.run(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            env={**os.environ, 'LC_ALL': 'C'},
-        )
-
-        if proc.returncode == 0:
-            return int(proc.stdout.split(None, 1)[0])
-
-        errors = [
-            line for line in proc.stderr.splitlines()
-            if line.strip()
-        ]
-
-        transient = bool(errors) and all(
-            'cannot access' in line
-            and line.endswith('No such file or directory')
-            for line in errors
-        )
-
-        if transient and path.exists() and attempt < 2:
-            print(
-                f'[capacity] transient scan failure; '
-                f'retry {attempt + 1}/2: {path}',
-                file=sys.stderr,
-                flush=True,
-            )
-            time.sleep(0.2)
-            continue
-
-        raise BuildError(
-            f'disk usage check failed for {path}: '
-            f'{proc.stderr.strip() or proc.returncode}'
-        )
-
-    raise BuildError(f'disk usage check failed for {path}')
-
-
 def check_capacity(*paths, copy_reserve=0):
-    if shutil.disk_usage(ROOT).free < FREE_BYTES + copy_reserve:
-        raise BuildError('insufficient disk space')
-    if disk_bytes(RELEASES) > RELEASE_BYTES:
-        raise BuildError('releases capacity exceeded')
-    roots = []
-    for path in sorted((Path(os.path.abspath(path)) for path in paths if path.exists()),
-                       key=lambda item: len(item.parts)):
-        if not any(path == parent or parent in path.parents for parent in roots):
-            roots.append(path)
-    if sum(disk_bytes(path) for path in roots) > BUILD_BYTES:
-        raise BuildError('build capacity exceeded')
+    release_capacity.check_build_usage(ROOT, RELEASES, paths, copy_reserve=copy_reserve,
+                                       measure_bytes=disk_bytes)
 
 
 def unit_state(unit):
@@ -299,7 +244,7 @@ def copy_output(source, destination):
     src = os.open(source, flags)
     dst = os.open(destination, flags)
     try:
-        release_tree.copy_tree(src, dst, max_bytes=BUILD_BYTES)
+        release_tree.copy_tree(src, dst, max_bytes=release_capacity.BUILD_BYTES)
     finally:
         os.close(src)
         os.close(dst)
@@ -349,7 +294,10 @@ def build(revision, digest, *, lifecycle_fd=None):
             raise BuildError('release already exists')
         if (ROOT / 'current').is_symlink() and os.path.realpath(ROOT / 'current') == str(provisional):
             raise BuildError('current points to requested release')
-        check_capacity(WORK)
+        tx.StateStore(ROOT / 'deployment-state').require_idle()
+        if revision in release_archive.index(RELEASES):
+            raise BuildError('archived revision; restore before building')
+        release_capacity.measure(ROOT, release_capacity.ARCHIVE).require_build()
         work = Path(tempfile.mkdtemp(prefix='.build-', dir=WORK))
         os.chmod(work, 0o711)
         stage = work / 'stage'
@@ -447,6 +395,7 @@ def main():
     try:
         build(sys.argv[1], sys.argv[2])
     except (OSError, ValueError, BuildError, intake.Rejected, release_tree.UnsafeTree,
+            tx.TransactionError, KeyError, TypeError,
             subprocess.SubprocessError) as error:
         print(f'ERROR: release build failed: {error}', file=sys.stderr)
         return 1

@@ -15,7 +15,7 @@ variable TRAVEL_CD_ENABLED 未設定或非 true，直到本手冊全部驗收及
 | /usr/local/sbin/travel-deploy-control | deploy/server/travel-deploy-control.candidate | root:root 0755 |
 | /usr/local/sbin/travel-receive-wrapper | deploy/server/receive-wrapper | root:root 0755 |
 | /etc/sudoers.d/travel-deploy | deploy/server/sudoers.candidate | root:root 0440 |
-| /usr/local/lib/travel-deploy/ | deploy/server/{artifact_stream,receive_artifact,release_builder,release_build_worker,release_tree,deploy_pipeline,deployment_controller,deployment_health,deployment_transaction}.py | root:root 0644，父目錄 0755 |
+| /usr/local/lib/travel-deploy/ | deploy/server/{artifact_stream,receive_artifact,release_builder,release_build_worker,release_tree,release_archive,release_capacity,release_lifecycle,release_policy,deploy_pipeline,deployment_controller,deployment_health,deployment_transaction}.py | root:root 0644，父目錄 0755 |
 | /opt/travel-app/tools/validate_artifact.py、extract_artifact.py | scripts/ 對應檔案；優先比對並保留已存在的可信版本 | root:root 0755，父目錄 root 控制 |
 | /usr/local/lib/travel-deploy/ | deploy/maintenance/{travel_backup_guard,travel_baseline}.py | root:root 0644 |
 | /usr/local/sbin/ | deploy/maintenance/travel-backup-guard、travel-backup-deployment-archive | root:root 0755 |
@@ -107,6 +107,7 @@ id ubuntu
 | /etc/travel-deploy | root:root 0700 |
 | /opt/travel-app/artifact-snapshots | root:travel-build 0710 |
 | /opt/travel-app/build-work | root:root 0711 |
+| /root/travel-release-archive | root:root 0700，與 releases 位於同一檔案系統，勿替換既有目錄 |
 | /opt/travel-app/releases | root 擁有，非特權帳號不可寫入；服務可讀取及穿越 |
 | /opt/travel-app/deployment-state | initialize-existing 建立 root:root 0700；狀態檔 root-only |
 
@@ -132,6 +133,8 @@ sudo install -d -o root -g root -m 0711 /opt/travel-app/build-work
 勿對未審查的既有目錄執行 install -d，它也可能改變既有權限。鎖不存在且
 相關程序均已停止時，由 root 以 noclobber 建立一次並設定 root:travel-backup
 0640；若已存在，確認 inode 安全且無持鎖程序後才調整權限，不重新建立。
+
+既有版本升級請沿用 [LIFECYCLE.md](LIFECYCLE.md) 的整組驗證、切換與回退流程。生命週期工具依賴同一版 Receiver、Builder、Controller 和交易模組。
 
 ## 工具、設定與初始健康版本
 
@@ -183,6 +186,8 @@ deployment-state、/etc/travel-deploy 與 /usr/local/lib/travel-deploy。
 檢查其他專案與服務。備份內含秘密，限制存取。
 
 ## 回復與啟用 CD
+
+歷史或封存交易須先依 [LIFECYCLE.md](LIFECYCLE.md) 使用 recover-history 或 recover 對帳，再處理一般部署交易。
 
 發現問題先保持或恢復 CD 停用並停備份排程，確認無進行中的部署、備份、job、
 builder cgroup 或 pending transaction。pending/restart_uncertain 由 root 依

@@ -2,6 +2,8 @@
 
 > 本文件記錄模組開發階段；正式安裝請以 [INSTALL.md](INSTALL.md) 為準。
 
+建置前的容量預算、inode 檢查與人工封存流程請見 [LIFECYCLE.md](LIFECYCLE.md)。
+
 `release_builder.py` 接受固定格式的 revision 與 digest，讀取模組 1 的 root 快照；
 它不修改 `current`，也不重啟服務。此候選工具尚未安裝或接入 SSH／sudo。
 
