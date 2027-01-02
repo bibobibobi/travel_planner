@@ -350,6 +350,9 @@ describe('登入初始化', () => {
     context.mockRestore(); toBlob.mockRestore(); alert.mockRestore();
   });
   it('日期捷徑跨年顯示並以實際標頭高度定位，不篩選其他天數', async () => {
+    // Local noon keeps the calendar day stable in every CI time zone.
+    vi.setSystemTime(new Date(2027, 0, 1, 12));
+    onTestFinished(() => vi.useRealTimers());
     const trip = { id: 1, title: '跨年旅程', start_date: '2026-12-31', end_date: '2027-01-02', role: 'owner' };
     fetch.mockImplementation(async url => {
       if (url.endsWith('/api/auth/csrf')) return reply(200, { csrf_token: 'csrf' });
@@ -362,6 +365,9 @@ describe('登入初始化', () => {
     render(<App />); fireEvent.click(await screen.findByText('跨年旅程'));
     const navigation = screen.getByRole('navigation', { name: '快速跳轉日期' });
     expect(within(navigation).getByText('Day 1 · 12/31')).toBeTruthy();
+    const today = within(navigation).getByRole('button', { name: 'Day 2 · 1/1今天' });
+    expect(within(today).getByText('今天')).toBeTruthy();
+    expect(within(navigation).getAllByText('今天')).toHaveLength(1);
     const button = within(navigation).getByRole('button', { name: 'Day 3 · 1/2' });
     const header = navigation.closest('[style*="sticky"]');
     vi.spyOn(header, 'getBoundingClientRect').mockReturnValue({ height: 120 });

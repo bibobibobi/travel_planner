@@ -69,3 +69,16 @@ Standards Review 及 Spec Review 分別核對規範與需求，並複核阻擋�
 | 79ab285 | 296767488 | 805517d3bb98da9c68d03d0336946881d5cc14c44c1bd413dcc9f8acedffa4ca | 0f89ddb569a1020f774cdf5943e44a9800c5cedfddb571096c8105889c1290ca |
 
 原始 releases 使用 2,625,290,240 bytes。三版合計 890,163,200 bytes，搬移後預估可用額度 1,417.25 MiB。全部原路復原後預估 568.33 MiB，仍可滿足 64 MiB 復原餘裕。若已新增版本，重新計算每次復原所需空間。搬移只減少 releases 使用量，主機仍需容納封存樹、清單和交易紀錄。
+
+## PR #22 候選重新凍結
+
+本次以 `afbb988` 為基礎，核對原清單 38 項，加入跨年測試後共 39 項。清單以 Git blob 原始位元組計算 SHA-256，包含本報告。請在乾淨 Linux checkout 執行 `sha256sum -c deploy/server/LIFECYCLE_SHA256SUMS`，並以 `git ls-tree HEAD deploy/server/release_lifecycle.py` 核對模式。
+
+- `deploy/server/release_lifecycle.py` 的 Git 模式由 100644 調整為 100755，保留原始 shebang 與內容。正式安裝使用 root:root 0644，由系統 Python 載入。
+- `frontend/src/App.test.jsx` 以當地時間 2027-01-01 12:00 固定日期，測試結束後恢復系統時間。保留跨年定位斷言，確認「今天」只出現在第二天。台北時區 Vitest 116 項及 UTC 跨年測試通過，ESLint 與正式建置通過。
+- 隔離工作樹 `c7318d3cd66621ae1a8b8fd6255bbfb3ce3920b3` 使用離線 QEMU 虛擬機，Ubuntu 22.04.5、Python 3.10.12、systemd 249、PostgreSQL 14.24、ext4、HPET。Ruff 全部通過，保留 EXE001。一般帳號執行 801 項，獨立 root 階段執行其餘 49 項。
+- 第一輪 850 項通過，工具交換與缺模組回退通過。客體缺少 `libsudo_util.so.0`，在整合測試啟動 `visudo` 時停止。補入 Ubuntu sudo 套件的函式庫，核對原 QA 腳本 SHA-256 後重新執行整套驗證。
+- 兩輪皆以約 10 毫秒間隔比較系統時鐘與單調時鐘。第一輪 61,658 次取樣，系統時鐘倒退 0 次。第二輪 58,666 次取樣，系統時鐘倒退 0 次。 每輪觀察 1,360 次 JWT iat 驗證及 55 筆 HTTP 422，未出現 iat 驗證失敗。保留原驗證條件及所有測試斷言。
+- 第二輪 801 項一般測試與 49 項 root 測試通過。整合階段用一般帳號執行入口與串流，依原安全規則禁止 root 解壓。建置程序忽略外部 pip 設定，因此在隔離客體使用 NAT 存取 PyPI。整合階段共 85,093 次取樣，系統時鐘倒退 0 次。整合結果 涵蓋生命週期、工具回退、入口、串流、Pipeline、建置與發布、Controller、Receiver、交易恢復、systemd 防護及備份，全部通過。
+
+此處記錄重新凍結當下的結果。推送後需另行確認分支、PR 與 main CI，正式工具更新前重新查核服務、備份與交易狀態。
