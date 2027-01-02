@@ -42,6 +42,7 @@ lock = root / '.lifecycle.lock'
 lock.touch(mode=0o644)
 
 builder.ROOT = intake.ROOT = root
+builder.release_capacity.ARCHIVE = mount / 'archive'
 builder.RELEASES = root / 'releases'
 builder.WORK = root / 'build-work'
 builder.SHARED = root / 'shared'
@@ -50,7 +51,7 @@ builder.EXTRACTOR = mount / 'tools/extract_artifact.py'
 builder.WORKER = mount / 'tools/release_build_worker.py'
 builder.BUILDER = build_user
 builder.UNIT_PREFIX = prefix
-builder.FREE_BYTES = 200 * 1024 * 1024
+builder.release_capacity.FREE_BYTES = 200 * 1024 * 1024
 intake.LOCK = lock
 
 old_rev = 'b' * 40
@@ -195,20 +196,20 @@ current_unchanged()
 
 limited_rev = 'd' * 40
 limited_digest = make_artifact(limited_rev, b'gunicorn==23.0.0\n')
-old_free = builder.FREE_BYTES
-builder.FREE_BYTES = 10**18
+old_free = builder.release_capacity.FREE_BYTES
+builder.release_capacity.FREE_BYTES = 10**18
 try:
     expect_failure(lambda: builder.build(limited_rev, limited_digest), 'insufficient disk')
 finally:
-    builder.FREE_BYTES = old_free
+    builder.release_capacity.FREE_BYTES = old_free
 assert not (root / 'releases' / limited_rev).exists()
 current_unchanged()
-old_limit = builder.RELEASE_BYTES
-builder.RELEASE_BYTES = 0
+old_limit = builder.release_capacity.RELEASE_BYTES
+builder.release_capacity.RELEASE_BYTES = 0
 try:
     expect_failure(lambda: builder.build(limited_rev, limited_digest), 'releases capacity exceeded')
 finally:
-    builder.RELEASE_BYTES = old_limit
+    builder.release_capacity.RELEASE_BYTES = old_limit
 assert not (root / 'releases' / limited_rev).exists()
 current_unchanged()
 

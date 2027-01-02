@@ -160,3 +160,38 @@ def test_interruption_then_denied_recovery_keeps_pending(store):
                    stop=lambda: stopped.append(True))
     assert stopped == [True]
     assert store.load()['transaction'] == {'old': OLD, 'new': NEW}
+
+def test_history_tracks_distinct_successful_activations_only(store):
+    third = 'c' * 40
+    deploy(store, NEW, lambda _: None, lambda: True)
+    deploy(store, third, lambda _: None, lambda: True)
+    checks = iter([False, True])
+    with pytest.raises(tx.TransactionError, match='rollback succeeded'):
+        deploy(store, 'd' * 40, lambda _: None, lambda: next(checks))
+    assert store.history() == [OLD, NEW, third]
+    deploy(store, NEW, lambda _: None, lambda: True)
+    assert store.history() == [OLD, NEW, third, NEW]
+    with pytest.raises(tx.TransactionError, match='invalid target'):
+        deploy(store, NEW, lambda _: None, lambda: True)
+    assert store.history() == [OLD, NEW, third, NEW]
+
+
+def test_history_interrupted_after_state_commit_is_recoverable(store, monkeypatch):
+    original = tx.atomic_write
+
+    def interrupt(path, data):
+        if path.name == 'release-history.json':
+            raise OSError('simulated power loss')
+        original(path, data)
+
+    monkeypatch.setattr(tx, 'atomic_write', interrupt)
+    with pytest.raises(OSError, match='power loss'):
+        deploy(store, NEW, lambda _: None, lambda: True)
+    with pytest.raises(tx.TransactionError, match='pending history'):
+        store.load()
+    assert tx.read_record(store.path)['current'] == NEW
+    monkeypatch.setattr(tx, 'atomic_write', original)
+    store.reconcile_history()
+    assert store.history() == [OLD, NEW]
+    store.reconcile_history()
+    assert store.history() == [OLD, NEW]

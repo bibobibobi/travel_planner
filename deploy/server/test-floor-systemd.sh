@@ -45,6 +45,11 @@ run_guard() {
 }
 write_policy
 run_guard || { echo 'Approved release rejected' >&2; exit 1; }
+for pending in history-pending.json lifecycle-pending.json; do
+    touch "$work/app/deployment-state/$pending"
+    if run_guard; then echo 'Unfinished lifecycle operation allowed' >&2; exit 1; fi
+    rm -f -- "$work/app/deployment-state/$pending"
+done
 printf '{"current":"%s","previous":null,"transaction":{"old":"%s","new":"%s","restart_uncertain":true}}\n' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' 'cccccccccccccccccccccccccccccccccccccccc' > "$work/app/deployment-state/deployment-state.json"
 if run_guard; then echo 'Pending transaction started without permit' >&2; exit 1; fi
 start=$(python3 - "$work/guard.py" "$$" <<'PY'

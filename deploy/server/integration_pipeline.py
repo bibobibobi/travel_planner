@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
 from pathlib import Path
 
 import deploy_pipeline as pipeline
@@ -16,6 +17,9 @@ import deployment_controller as controller
 import deployment_health as health
 import receive_artifact as receiver
 import release_builder as builder
+import release_capacity as capacity
+import release_lifecycle as lifecycle
+from deployment_transaction import atomic_write, encode
 from integration_floor_fixture import approve, configure
 
 mount, build_user, app_user, deploy_user, unit, prefix, port, mode = sys.argv[1:]
@@ -26,6 +30,9 @@ assert os.geteuid() == 0 and mount.parent == Path('/run')
 assert mount.name.startswith('travel-pipeline-test.') and mount.is_dir()
 root = mount / 'app'
 root.mkdir(mode=0o755)
+capacity.ARCHIVE = mount / 'archive'
+capacity.ARCHIVE.mkdir(mode=0o700)
+lifecycle.CONFIG_ROOTS = (mount / 'tools',)
 for name in ('incoming', 'staging', 'build-inputs', 'releases', 'build-work',
              'artifact-snapshots', 'shared', 'deployment-state', 'config'):
     (root / name).mkdir(mode=0o700 if name in ('deployment-state', 'config') else 0o755)
@@ -60,7 +67,7 @@ builder.EXTRACTOR = mount / 'tools/extract_artifact.py'
 builder.WORKER = mount / 'tools/release_build_worker.py'
 builder.BUILDER = build_user
 builder.UNIT_PREFIX = prefix
-builder.FREE_BYTES = 200 * 1024 * 1024
+builder.release_capacity.FREE_BYTES = 200 * 1024 * 1024
 controller.CURRENT = root / 'current'
 controller.STATE = root / 'deployment-state'
 controller.SERVICE = health.SERVICE = unit
@@ -270,4 +277,66 @@ probe = subprocess.run(['/usr/sbin/runuser', '-u', deploy_user, '--', '/usr/bin/
                         '-c', replace_probe, str(lock)], cwd='/', capture_output=True, check=False)
 assert probe.returncode == 0, probe.stderr
 assert (root / 'shared/.env').read_text(encoding='ascii') == 'TEST_SECRET=fixture\n'
+# The expected invalid build can leave a failed transient unit referencing its
+# former venv. Clear only this test's proven-stopped units before inventory.
+listing = subprocess.check_output(['/bin/systemctl', 'list-units', '--state=failed',
+                                   '--plain', '--no-legend', '--no-pager', prefix + '-*.service'], text=True)
+for line in listing.splitlines():
+    name = line.split()[0]
+    assert name.startswith(prefix + '-') and name.endswith('.service')
+    assert not builder.has_pending_job(name) and not builder.unit_state(name)['ControlGroup']
+    subprocess.run(['/bin/systemctl', 'reset-failed', name], check=True, timeout=10)
+# Keep the same real service, lock and artifact across the lifecycle rehearsal.
+# Three subsequent healthy activations move the first built version beyond the rollback window.
+more = ['1' * 40, '2' * 40, '3' * 40]
+approved = {old: 'd' * 64, new: digest, bad: bad_digest}
+for revision in more:
+    payload, checksum = artifact(revision, 'healthy')
+    approved[revision] = checksum
+    fixture_release(revision, 'healthy', checksum)
+    (receiver.SNAPSHOTS / f'{revision}-{checksum}.tar.gz').write_bytes(payload)
+approve(policy, approved)
+for revision in more:
+    held = receiver.take_lock()
+    try:
+        controller.deploy(revision)
+    finally:
+        os.close(held)
+assert store.history() == [old, new, *more]
+evidence = {'source': 'isolated healthy deployment sequence', 'deployments': store.history(),
+            'pins': [old, bad, incomplete], 'unapproved': []}
+path = controller.STATE / 'history-evidence.json'
+atomic_write(path, encode(evidence))
+lifecycle.execute('init-history', hashlib.sha256(path.read_bytes()).hexdigest())
+atomic_write(controller.STATE / 'database-compatibility.json', encode({
+    'current': more[-1], 'activation_id': store.history_record()['activations'][-1],
+    'database_generation': store.history_record()['database_generation'], 'compatible': more[:2], 'evidence': 'isolated HTTP fixture without database'}))
+status = lifecycle.execute('status')
+assert status['versions'][more[1]]['direct_rollback'], (status['blockers'], status['versions'][more[1]])
+capacity.RELEASE_BYTES = (capacity.BUILD_RESERVE + capacity.disk_bytes(controller.RELEASES)
+                          - capacity.disk_bytes(controller.RELEASES / new))
+proposal = lifecycle.execute('plan')
+assert proposal['candidates'] == [new], proposal['blockers']
+lifecycle.execute('archive', proposal['plan_sha256'])
+assert lifecycle.execute('verify', new)['verified']
+rejected(raw, new, digest, pipeline.PipelineError, 'restore')
+archived_raw, archived_digest = artifact(new, 'archived-republish')
+with allowlist.open('a', encoding='ascii') as stream:
+    stream.write(f'{new} {archived_digest}\n')
+rejected(archived_raw, new, archived_digest, pipeline.PipelineError, 'restore')
+assert not (receiver.SNAPSHOTS / f'{new}-{archived_digest}.tar.gz').exists()
+assert controller.current_revision() == more[-1]
+held = receiver.take_lock()
+try:
+    controller.deploy(more[1])
+finally:
+    os.close(held)
+assert health.healthy() and controller.current_revision() == more[1]
+lifecycle.execute('restore', new)
+# Allow the isolated unit's start-rate window to expire between rapid switches.
+time.sleep(10)
+assert 'RELEASE_REUSED' in invoke(raw, new, digest)
+assert controller.current_revision() == new and health.healthy()
+assert store.history() == [old, new, *more, more[1], new]
+print('LIFECYCLE_INTEGRATION_OK')
 print('PIPELINE_SCENARIOS_OK')

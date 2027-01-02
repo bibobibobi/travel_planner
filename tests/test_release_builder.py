@@ -9,7 +9,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'deploy' / 'server'
 import release_builder as builder
 
 
-def test_duplicate_release_is_not_removed(tmp_path, monkeypatch):
+@pytest.mark.parametrize('pending', [False, True])
+def test_duplicate_release_is_not_removed(tmp_path, monkeypatch, pending):
     root = tmp_path / 'app'
     for name in ('releases', 'build-work', 'shared', 'artifact-snapshots', 'tools'):
         (root / name).mkdir(parents=True, exist_ok=True)
@@ -34,6 +35,14 @@ def test_duplicate_release_is_not_removed(tmp_path, monkeypatch):
         pw_uid=12345, pw_gid=12345, pw_shell='/usr/sbin/nologin'))
     monkeypatch.setattr(builder.os, 'getgrouplist', lambda *args: [12345])
     (root / 'shared').chmod(0o750)
+    if pending:
+        state = root / 'deployment-state'
+        state.mkdir()
+        (state / 'history-pending.json').write_text('{}')
+        (root / 'artifact-snapshots' / f'{"d" * 40}-{digest}.tar.gz').write_bytes(b'snapshot')
+        with pytest.raises(builder.tx.TransactionError, match='pending history'):
+            builder.build('d' * 40, digest)
+        assert not list((root / 'build-work').iterdir())
     with pytest.raises(builder.BuildError, match='already exists'):
         builder.build(rev, digest)
     assert (existing / 'sentinel').read_text(encoding='ascii') == 'preserve'
@@ -59,7 +68,7 @@ def test_capacity_does_not_count_child_twice(tmp_path, monkeypatch):
         return 20
     monkeypatch.setattr(builder, 'ROOT', tmp_path)
     monkeypatch.setattr(builder, 'RELEASES', releases)
-    monkeypatch.setattr(builder, 'BUILD_BYTES', 25)
+    monkeypatch.setattr(builder.release_capacity, 'BUILD_BYTES', 25)
     monkeypatch.setattr(builder, 'disk_bytes', disk_bytes)
     monkeypatch.setattr(builder.shutil, 'disk_usage', lambda path: SimpleNamespace(free=10**12))
     builder.check_capacity(child, work, child)

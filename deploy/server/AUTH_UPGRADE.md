@@ -14,6 +14,8 @@
 
 亦須將 `travel-deploy-tmpfiles.conf` 安裝為 `/etc/tmpfiles.d/travel-deploy.conf`（root:root 0644），由 tmpfiles 建立 `/run/travel-deploy`（root:root 0700）。Controller 只在持鎖的受控重啟期間建立短暫 permit；guard 在 pending transaction 時要求 permit 內 PID 與 `/proc` 啟動時間仍相符。主機重開機後 `/run` 的 permit 消失，故 pending transaction 不會自行啟動服務；管理員需調查並用受控 recovery。未能確認 tmpfiles、權限或 systemd 實際載入時停止。
 
+本節下方為歷史升級命令。包含生命週期工具的新版本請先按 [LIFECYCLE.md](LIFECYCLE.md) 完成整組工具更新，包含 release_archive、release_capacity、release_lifecycle、Receiver、Builder、Controller、交易與備份 guard，再核對 Guard 與政策。勿混用歷史命令逐檔覆寫。
+
 僅在隔離驗證通過、來源檔置於已核實 root 擁有且非特權帳號不可寫的 `$TRUSTED_SOURCE`，且維護窗口無其他部署或備份持鎖時，管理員可依序安裝以下候選檔；實際執行前先備份既有檔案並核對 checksum、owner、mode。`deployment_health.py` 不在此更新清單中：
 
 ```sh
@@ -60,7 +62,7 @@ bash deploy/server/test-pipeline-linux.sh "$PWD" --recovery-only
 
 核對實際服務、部署 controller 狀態、Nginx、Python 3.10 和 PostgreSQL 14；`deploy/server/INSTALL.md` 的歷史 revision 不代表現在正式狀態。檢查 lifecycle lock、排程與部署狀態，不輸出 `.env` 或資料庫連線。保留 root-only 管理工作階段，確認已備份資料庫、uploads、現有 release 與 root 工具，並在隔離環境演練還原。
 
-新版 artifact 的精確白名單增加 `auth_backend.py` 和 `scripts/migrate_auth.py`、`scripts/migrate_expense_rates.py`、`scripts/migrate_trip_invitations.py`、`scripts/migrate_pending_map.py`。本機工具、資料庫與環境檔不在白名單。server-side extractor 從 `/opt/travel-app/tools/` 匯入 validator；現有 root-owned `/opt/travel-app/tools/validate_artifact.py` 必須由管理員用經審查、可追溯到最終 commit 的同名候選檔更新。`extract_artifact.py` API 未變，但應比對已安裝版本並以兩者組合執行隔離驗證。Release Builder 本次不需更新；Controller 則必須與前述 Policy、Transaction 及 Pipeline 候選模組一併更新並驗證。若現有檔案不同於已審查基線，停止調查。新的 validator 不再接受缺少新增必要檔的舊 artifact；現有 release 的安全回滾問題也不能靠保留舊 validator 解決。
+新版 artifact 的精確白名單增加 `auth_backend.py` 和 `scripts/migrate_auth.py`、`scripts/migrate_expense_rates.py`、`scripts/migrate_trip_invitations.py`、`scripts/migrate_pending_map.py`。本機工具、資料庫與環境檔不在白名單。server-side extractor 從 `/opt/travel-app/tools/` 匯入 validator；現有 root-owned `/opt/travel-app/tools/validate_artifact.py` 必須由管理員用經審查、可追溯到最終 commit 的同名候選檔更新。`extract_artifact.py` API 未變，但應比對已安裝版本並以兩者組合執行隔離驗證。歷史升級當時的 Release Builder 不需更新，生命週期版本則需整組更新；Controller 則必須與前述 Policy、Transaction 及 Pipeline 候選模組一併更新並驗證。若現有檔案不同於已審查基線，停止調查。新的 validator 不再接受缺少新增必要檔的舊 artifact；現有 release 的安全回滾問題也不能靠保留舊 validator 解決。
 
 以下僅供管理員確認備份與授權後，在無部署工作持鎖的維護窗口執行；`<verified-source>` 必須是經獨立審查、校驗並由 root 控制的最終 commit 來源，不可直接使用可被非特權帳號修改的工作目錄：
 
@@ -78,6 +80,8 @@ sudo stat -c '%U:%G %a %n' /opt/travel-app/tools/validate_artifact.py
 ## 維護窗口、備份與 migration
 
 停止用戶寫入及 Socket 服務、確認沒有尚在執行的工作，再備份 PostgreSQL 和同一時間點的 uploads；備份須包含 schema、角色所需權限、資料、版本及校驗資訊。使用受限帳號及 root-only 位置，不把密碼放在命令列或日誌。先在獨立資料庫演練 `pg_restore`、抽樣帳號／分享／金額／圖片並確認可讀，不以備份成功訊息代替還原測試。記錄備份完成時刻及寫入停止時間。資料庫與 uploads 的快照不一致會造成圖片遺失或孤兒；還原舊快照也會失去快照後寫入資料。
+
+生命週期版必須在第一筆 migration 前執行 `release_lifecycle.py invalidate-db migration`，資料庫還原前執行 `invalidate-db restore`。依 [LIFECYCLE.md](LIFECYCLE.md) 確認資料庫世代已更新，並持續排除其他部署。若部分 migration 已提交，舊相容性證據仍保持失效。
 
 四個工具均使用 SQLAlchemy 獨立交易、結構及版本驗證、可重跑；正式 migration **不使用 `db.create_all()`**。以受信任 artifact 對應的受限環境、經管理員確認只指向目標資料庫的設定，依序人工執行：
 

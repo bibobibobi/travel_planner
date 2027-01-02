@@ -2,6 +2,7 @@
 """Root-only isolated filesystem integration; invoked by test-backup-root.sh."""
 import fcntl
 import grp
+import io
 import json
 import os
 import pwd
@@ -83,6 +84,18 @@ rejected(guard.current_packages, 'pending')
 state.write_text(json.dumps({'current': revision, 'previous': None, 'transaction': None}))
 assert guard.current_packages() == b'Fixture==1.0\n'
 assert not marker.exists(), 'Release Python was executed'
+for name in ('lifecycle-pending.json', 'history-pending.json'):
+    pending = state_dir / name
+    pending.touch(mode=0o600)
+    rejected(guard.current_packages, 'pending')
+    pending.unlink()
+for name in ('release-history.json', 'lifecycle-event-test.json'):
+    (state_dir / name).touch(mode=0o600)
+wrapper = (repo / 'deploy/maintenance/travel-backup-deployment-archive').read_text(encoding='utf-8')
+assert 'opt/travel-app/deployment-state' in wrapper
+with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(
+        ['/usr/bin/tar', '-czf', '-', '-C', str(root), 'deployment-state'])), mode='r:gz') as archive:
+    assert {'deployment-state/release-history.json', 'deployment-state/lifecycle-event-test.json'} <= set(archive.getnames())
 
 source = (repo / 'deploy/maintenance/backup.sh').read_text(encoding='utf-8').rstrip()
 assert source.endswith('\nmain')

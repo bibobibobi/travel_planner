@@ -103,7 +103,7 @@ chown root:root "$work"
 chmod 0755 "$work"
 mount --bind "$work" "$mountpoint"; mounted=1
 mkdir -m 0755 "$mountpoint/tools"
-install -m 0644 "$repo/deploy/server/release_builder.py" "$repo/deploy/server/release_tree.py" \
+install -m 0644 "$repo/deploy/server/release_archive.py" "$repo/deploy/server/deployment_transaction.py" "$repo/deploy/server/release_capacity.py" "$repo/deploy/server/release_builder.py" "$repo/deploy/server/release_tree.py" \
     "$repo/deploy/server/receive_artifact.py" "$repo/deploy/server/artifact_stream.py" \
     "$repo/deploy/server/release_build_worker.py" "$repo/deploy/server/integration_release.py" \
     "$repo/deploy/server/integration_cgroup.py" "$mountpoint/tools/"

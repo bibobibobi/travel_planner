@@ -3,6 +3,8 @@
 > Backup V6 已納入 deploy/maintenance；下方缺少原始碼的說明屬歷史紀錄。
 > 正式安裝請以 [INSTALL.md](INSTALL.md) 與 [BACKUP.md](../maintenance/BACKUP.md) 為準。
 
+生命週期候選版的預建保護、歷史紀錄與復原流程請見 [LIFECYCLE.md](LIFECYCLE.md)。
+
 `deploy_pipeline.py` 由固定、無參數的 root wrapper 接收標準輸入；以同一個
 lifecycle lock 執行 Receiver、Builder 與 Controller。重試會重新接收及驗證
 資料，既有快照或 Release 只有在可信且 SHA256 相符時才重用；不完整或摘要

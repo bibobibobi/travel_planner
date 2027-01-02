@@ -2,6 +2,8 @@
 
 > 本文件記錄模組開發階段；正式安裝請以 [INSTALL.md](INSTALL.md) 為準。
 
+生命週期版 Receiver 需要同版 deployment_transaction.py，持鎖後會先拒絕未完成的歷史或封存交易。
+
 現有候選部署入口保持停用。`ssh-receive-fragment.sh` 只展示在現有正式 Bash
 入口的 ping/status case 與原本 regex 之間加入的分支，既有四個指令不應修改。
 `receive-wrapper` 不接受參數，sudoers 僅允許此固定命令；Python 再獨立檢查

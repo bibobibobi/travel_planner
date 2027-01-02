@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Receive and validate an artifact; this program never deploys a release.
 
-Install alongside artifact_stream.py as root-owned files. The only input is a
+Install alongside artifact_stream.py and deployment_transaction.py as root-owned files. The only input is a
 single ASCII revision/digest header followed by binary data on stdin.
 """
 import fcntl
@@ -18,6 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import deployment_transaction as transaction
 from artifact_stream import DIGEST, MAX_BYTES, REVISION, ReceiveError, receive
 
 ROOT = Path('/opt/travel-app')
@@ -159,7 +160,7 @@ def read_header(fd):
     return header.decode('ascii').split(' ')
 
 
-def accept(fd, *, lifecycle_fd=None, allow_existing=False):
+def accept(fd, *, lifecycle_fd=None, allow_existing=False, preflight=None):
     revision, digest = read_header(fd)
     if not REVISION.fullmatch(revision) or not DIGEST.fullmatch(digest):
         raise Rejected('invalid parameters')
@@ -179,6 +180,12 @@ def accept(fd, *, lifecycle_fd=None, allow_existing=False):
         reuse_lock(lock)
     temp = None
     try:
+        try:
+            transaction.StateStore(ROOT / 'deployment-state').require_idle()
+        except transaction.TransactionError as error:
+            raise Rejected(str(error)) from error
+        if preflight is not None:
+            preflight(revision)
         capacity()
         final = SNAPSHOTS / (revision + '-' + digest + '.tar.gz')
         if os.path.lexists(final) and not allow_existing:

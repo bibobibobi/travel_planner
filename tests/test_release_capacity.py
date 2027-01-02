@@ -122,7 +122,7 @@ def test_releases_capacity_exceeded(monkeypatch):
     monkeypatch.setattr(
         builder,
         "disk_bytes",
-        Mock(return_value=builder.RELEASE_BYTES + 1),
+        Mock(return_value=builder.release_capacity.RELEASE_BYTES + 1),
     )
 
     with pytest.raises(
@@ -136,7 +136,7 @@ def test_insufficient_free_space(monkeypatch):
     monkeypatch.setattr(
         builder.shutil,
         "disk_usage",
-        Mock(return_value=Mock(free=builder.FREE_BYTES - 1)),
+        Mock(return_value=Mock(free=builder.release_capacity.FREE_BYTES - 1)),
     )
 
     with pytest.raises(
@@ -155,7 +155,7 @@ def test_build_capacity_exceeded(monkeypatch, tmp_path):
     monkeypatch.setattr(
         builder,
         "disk_bytes",
-        Mock(side_effect=[0, builder.BUILD_BYTES + 1]),
+        Mock(side_effect=[0, builder.release_capacity.BUILD_BYTES + 1]),
     )
 
     with pytest.raises(
@@ -163,3 +163,27 @@ def test_build_capacity_exceeded(monkeypatch, tmp_path):
         match="build capacity exceeded",
     ):
         builder.check_capacity(tmp_path)
+
+@pytest.mark.parametrize(("extra", "shortfall"), [(0, 0), (1, 1)])
+def test_new_build_reserves_two_trees_and_margin(extra, shortfall):
+    from release_capacity import Capacity
+
+    capacity = Capacity(
+        releases=(3072 - 1264) * 1024**2 + extra, work=0, archive=0,
+        free=10 * 1024**3, inodes=1_000_000,
+    )
+    assert capacity.shortfall == shortfall
+    if shortfall:
+        with pytest.raises(builder.BuildError, match="1 bytes"):
+            capacity.require_build()
+    else:
+        capacity.require_build()
+
+
+def test_build_requires_free_inodes_and_disk():
+    from release_capacity import Capacity
+
+    with pytest.raises(builder.BuildError, match="inode"):
+        Capacity(0, 0, 0, 10 * 1024**3, 1).require_build()
+    with pytest.raises(builder.BuildError, match="insufficient disk"):
+        Capacity(0, 0, 0, 700 * 1024**2, 1_000_000).require_build()

@@ -14,6 +14,7 @@ REVISION, DIGEST, OLD = 'a' * 40, 'b' * 64, 'c' * 40
 
 @pytest.fixture
 def setup_pipeline(tmp_path, monkeypatch):
+    monkeypatch.setattr(pipeline.lifecycle.capacity, 'ARCHIVE', tmp_path / 'archive')
     releases = tmp_path / 'releases'
     releases.mkdir()
     lock = tmp_path / 'lock'
@@ -22,9 +23,11 @@ def setup_pipeline(tmp_path, monkeypatch):
     events = []
     monkeypatch.setattr(pipeline.receiver, 'take_lock', lambda: lock_fd)
     monkeypatch.setattr(pipeline.controller, 'RELEASES', releases)
+    monkeypatch.setattr(pipeline.controller, 'STATE', tmp_path)
     monkeypatch.setattr(pipeline.controller, 'open_store', lambda: SimpleNamespace(load=lambda: {'current': OLD}))
     monkeypatch.setattr(pipeline.controller, 'recover_if_needed', lambda store: False)
-    def receive(fd, *, lifecycle_fd, allow_existing):
+    def receive(fd, *, lifecycle_fd, allow_existing, preflight):
+        preflight(REVISION)
         events.append(('receive', fd, lifecycle_fd, allow_existing))
         return REVISION, DIGEST
     def build(revision, digest, *, lifecycle_fd):
@@ -101,3 +104,17 @@ def test_admin_prepare_refuses_pending_transaction(setup_pipeline, monkeypatch):
     with pytest.raises(pipeline.PipelineError, match='pending transaction'):
         pipeline.prepare(9)
     assert not events
+
+def test_prepare_protects_release_before_build_can_be_interrupted(setup_pipeline, monkeypatch):
+    monkeypatch.setattr(pipeline.controller, 'open_store', lambda: SimpleNamespace(
+        load=lambda: {'current': OLD, 'previous': None, 'transaction': None}))
+    monkeypatch.setattr(pipeline.controller, 'current_revision', lambda: OLD)
+    monkeypatch.setattr(pipeline.controller, 'no_service_jobs', lambda: True)
+
+    def interrupted(*args, **kwargs):
+        assert (pipeline.controller.STATE / f'prepared-{REVISION}.json').is_file()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pipeline.builder, 'build', interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        pipeline.prepare(9)

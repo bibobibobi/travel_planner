@@ -28,7 +28,7 @@ builder.RELEASES = root / 'releases'
 builder.WORK = root / 'build-work'
 builder.SHARED = root / 'shared'
 builder.BUILDER = build_user
-builder.FREE_BYTES = 200 * 1024 * 1024
+builder.release_capacity.FREE_BYTES = 200 * 1024 * 1024
 marker = stage / 'escaped'
 source = mount / 'tools/spawn_background.py'
 source.write_text("import os,time\nif os.fork()==0:\n os.setsid(); time.sleep(4); "
